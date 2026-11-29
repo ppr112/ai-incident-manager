@@ -1,0 +1,10 @@
+# Tempo as one small pod, receiving traces over OTLP
+tempo:
+  retention: 48h
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: 0.0.0.0:4317   # listen on all interfaces, not just localhost
+        http:
+          endpoint: 0.0.0.0:4318

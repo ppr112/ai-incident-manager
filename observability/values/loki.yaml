@@ -1,0 +1,41 @@
+# Loki as one small pod, storing logs on its own disk (local only)
+deploymentMode: SingleBinary
+
+loki:
+  auth_enabled: false          # one tenant, no login (local only)
+  commonConfig:
+    replication_factor: 1      # one copy is enough on a laptop
+  storage:
+    type: filesystem
+  schemaConfig:
+    configs:
+      - from: "2024-04-01"
+        store: tsdb
+        object_store: filesystem
+        schema: v13
+        index:
+          prefix: loki_index_
+          period: 24h
+  limits_config:
+    retention_period: 48h
+
+singleBinary:
+  replicas: 1
+
+# Turn off the scaled-out parts and extras we don't need locally
+read:
+  replicas: 0
+write:
+  replicas: 0
+backend:
+  replicas: 0
+gateway:
+  enabled: false
+chunksCache:
+  enabled: false
+resultsCache:
+  enabled: false
+lokiCanary:
+  enabled: false
+test:
+  enabled: false
