@@ -1,0 +1,43 @@
+# OpenTelemetry Collector: one pod per node (DaemonSet)
+mode: daemonset
+fullnameOverride: otel-collector     # makes the Service simply "otel-collector"
+
+image:
+  repository: otel/opentelemetry-collector-contrib
+
+presets:
+  logsCollection:
+    enabled: true        # read every container's stdout from the node's log files
+  kubernetesAttributes:
+    enabled: true        # tag everything with namespace, pod and deployment names
+
+service:
+  enabled: true          # one stable address for apps to send OTLP to
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+config:
+  exporters:
+    otlp/tempo:
+      endpoint: tempo.observability.svc.cluster.local:4317
+      tls:
+        insecure: true   # plain-text inside the cluster (local only)
+    otlphttp/loki:
+      endpoint: http://loki.observability.svc.cluster.local:3100/otlp
+    prometheusremotewrite:
+      endpoint: http://monitoring-kube-prometheus-prometheus.observability.svc.cluster.local:9090/api/v1/write
+      resource_to_telemetry_conversion:
+        enabled: true    # turn pod/service names into Prometheus labels
+  service:
+    pipelines:
+      traces:
+        exporters: [otlp/tempo]
+      metrics:
+        exporters: [prometheusremotewrite]
+      logs:
+        exporters: [otlphttp/loki]

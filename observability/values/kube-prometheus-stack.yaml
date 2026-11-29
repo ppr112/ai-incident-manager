@@ -10,10 +10,11 @@ grafana:
     - name: Tempo
       type: tempo
       uid: tempo
-      url: http://tempo.observability.svc.cluster.local:3200  # local only. A real cluster would use a Secret
+      url: http://tempo.observability.svc.cluster.local:3200    # local only. A real cluster would use a Secret
 
 prometheus:
   prometheusSpec:
+    enableRemoteWriteReceiver: true
     retention: 2d
     # Pick up ServiceMonitors from any namespace, not only this release's
     serviceMonitorSelectorNilUsesHelmValues: false
