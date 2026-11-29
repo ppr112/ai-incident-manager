@@ -1,3 +1,4 @@
+from opentelemetry import trace
 import os
 import uuid
 
@@ -26,6 +27,10 @@ def healthz():
 @app.post("/checkout")
 def checkout(req: CheckoutRequest):
     order_id = f"o-{uuid.uuid4().hex[:8]}"
+    span = trace.get_current_span()
+    span.set_attribute("app.order_id", order_id)
+    span.set_attribute("app.sku", req.sku)
+    span.set_attribute("app.amount", req.amount)
 
     with httpx.Client(timeout=TIMEOUT) as client:
         # 1. Ask inventory: is it in stock?
