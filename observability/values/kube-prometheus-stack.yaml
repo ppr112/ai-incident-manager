@@ -26,6 +26,7 @@ prometheus:
 
 alertmanager:
   alertmanagerSpec:
+  config:
     resources:
       requests:
         cpu: 10m
@@ -40,3 +41,22 @@ kubeScheduler:
   enabled: false
 kubeProxy:
   enabled: false
+
+alertmanager:
+  config:
+    route:
+      receiver: "null"                  # default: alerts go nowhere
+      group_by: ["alertname", "service"]
+      group_wait: 30s                   # wait 30 s to batch related alerts into one message
+      group_interval: 5m                # wait 5 m before sending updates about the same group
+      repeat_interval: 4h               # re-send a still-firing alert every 4 h
+      routes:
+        - receiver: incident-agent
+          matchers:
+            - alertname = "CheckoutHighErrorRate"
+    receivers:
+      - name: "null"
+      - name: incident-agent
+        webhook_configs:
+          - url: http://incident-agent.agent.svc.cluster.local/alerts
+            send_resolved: true         # also tell the agent when the alert clears
