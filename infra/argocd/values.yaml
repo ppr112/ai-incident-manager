@@ -1,0 +1,8 @@
+# Argo CD for a local kind cluster
+dex:
+  enabled: false            # no single sign-on; local admin login only
+notifications:
+  enabled: false            # no Slack/email notifications from Argo itself
+configs:
+  params:
+    server.insecure: true   # plain HTTP behind kubectl port-forward (local only)
