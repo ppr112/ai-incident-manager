@@ -28,7 +28,7 @@ services:
     tag: "0.1.0"
     replicas: 2
     env: 
-      DB_HOST: postgres           # the Service name of the database
+      DB_HOST: payment-db          # new  database host for payment service
 postgres: 
    enabled: true
    image: postgres:16-alpine    
