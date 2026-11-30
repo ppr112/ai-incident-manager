@@ -4,10 +4,11 @@ An AI assistant that investigates Kubernetes production incidents. When an alert
 gathers metrics, logs, traces and deploy history, names the likely root cause with evidence,
 and proposes a fix that **a human must approve** before anything runs.
 
-**Status:** Phase 1 (platform) in progress. Steps 1–7 of 8 are done: the cluster, three
-instrumented services, a full observability stack, steady in-cluster traffic, a "Shop Health"
-dashboard kept as code, and a first incident drill (break, diagnose, roll back, verify).
-Everything runs locally on kind.
+**Status:** Phase 1 (platform) complete. The cluster, three instrumented services, a full
+observability stack, steady in-cluster traffic, a "Shop Health" dashboard kept as code, and
+GitOps with Argo CD are all in place. Two incident drills have been run by hand: a `kubectl`
+change rolled back with `kubectl`, and a bad commit fixed with `git revert`. Everything runs
+locally on kind. Next: alerts that wake up the agent (Phase 2).
 
 ---
 
@@ -26,12 +27,17 @@ scale, open a ticket), run only after approval in Slack, go through Git, and are
 ## What runs today
 
 ```
+ GitHub repo (main) ◄── git push
+        │ polled every ~3 min, or on Refresh
+        ▼
+     Argo CD ── renders deploy/charts/shop ── syncs + self-heals ──┐
+                                                                   ▼
  shop namespace                         observability namespace
 ┌───────────────────────────┐   OTLP   ┌────────────────────────┐   traces ──► Tempo ─────┐
 │ loadgen (5 req/s)         │ ───────► │ OpenTelemetry Collector│   metrics ─► Prometheus ─┼─► Grafana
 │   └─► checkout ──► inventory         │ (DaemonSet, per node)  │   logs ────► Loki ──────┘   "Shop Health"
-│           └─────► payment │ ─stdout─►│ reads pod log files,   │                             dashboard
-│ 2 replicas each, probes,  │          │ adds k8s metadata      │   Prometheus ─► Alertmanager
+│           └─────► payment ──► postgres  reads pod log files,  │                             dashboard
+│ 2 replicas each, probes,  │ ─stdout─►│ adds k8s metadata      │   Prometheus ─► Alertmanager
 │ resource limits           │          └────────────────────────┘
 └───────────────────────────┘
 ```
@@ -41,18 +47,22 @@ scale, open a ticket), run only after approval in Slack, go through Git, and are
 | **kind cluster** | 1 control plane + 2 workers, defined in `infra/kind/kind-config.yaml` |
 | **checkout** | Entry point. Calls inventory, then payment, with a 3 s timeout. 409 for out of stock, 404 for unknown SKU, 500 when a dependency fails |
 | **inventory** | Stock lookup with simulated 10–50 ms latency |
-| **payment** | Charges with simulated 50–150 ms latency. Checks its database host (`DB_HOST`) and returns 503 when unreachable, the basis of the headline demo fault |
+| **payment** | Charges with simulated 50–150 ms latency. Opens a TCP connection to its database (`DB_HOST`) on every charge and returns 503 when it can't, the basis of the headline demo fault |
+| **postgres** | Payment's database. Created before the apps by an Argo CD sync wave. Passwordless and without persistent storage (local demo only) |
+| **loadgen** | Sends 5 checkouts per second from inside the cluster with a realistic mix: 70% `sku-1`, 20% `sku-2` (200), 10% out of stock (409), 10% unknown SKU (404). Logs a status-code summary every 10 s |
+| **Helm chart `shop`** | One template per kind of object, looped over the services listed in `values.yaml`. Image tags, replicas and environment variables are one-line changes there |
+| **Argo CD** | Watches `main` and keeps the `shop` namespace matching the chart: auto-sync, prune, self-heal. A change made with `kubectl` to a field the chart declares is reverted within about a second |
 | **OpenTelemetry** | Auto-instrumentation for FastAPI and httpx, plus custom spans (`db.connect` records the host and exception) and business attributes (`app.order_id`, `app.sku`) |
 | **OTel Collector** | Receives OTLP from the apps, tails container stdout, tags everything with namespace/pod/deployment, routes to the backends |
 | **Prometheus + Alertmanager** | kube-prometheus-stack; receives app metrics by remote write |
 | **Loki** | Single-binary log store, receives logs over OTLP |
 | **Tempo** | Single-binary trace store |
 | **Grafana** | One UI for all three, with Prometheus, Loki and Tempo data sources provisioned from values files |
-| **loadgen** | Sends 5 checkouts per second from inside the cluster with a realistic mix: 70% `sku-1`, 20% `sku-2` (200), 10% out of stock (409), 10% unknown SKU (404). Logs a status-code summary every 10 s |
 | **Shop Health dashboard** | Six panels read top to bottom: checkout error rate (green/yellow/red at 1% and 5%), requests per second, 5xx rate by service with a 5% line, p95 latency with a 500 ms line, pod restarts, and 5xx log lines. Stored as JSON in Git and loaded by Grafana's dashboard sidecar from a labeled ConfigMap |
 
-Configuration lives outside the images: service URLs and OpenTelemetry settings come from
-environment variables and a ConfigMap, so the same image runs on a laptop, in kind, or on EKS.
+Configuration lives outside the images: service URLs, the database host and OpenTelemetry
+settings come from environment variables set by the chart, so the same image runs on a laptop,
+in kind, or on EKS.
 
 ---
 
@@ -62,8 +72,13 @@ environment variables and a ConfigMap, so the same image runs on a laptop, in ki
 ai-incident-manager/
 ├── apps/                     # checkout, payment, inventory (FastAPI + OpenTelemetry), loadgen
 │   └── <service>/            #   main.py, requirements.txt, Dockerfile
-├── deploy/k8s/               # Namespace, OTel ConfigMap, Deployments and Services, loadgen
-├── infra/kind/               # kind cluster definition
+├── deploy/
+│   ├── charts/shop/          # Helm chart: Deployments, Services, OTel ConfigMap, Postgres, loadgen
+│   │   └── values.yaml       #   the knobs: tags, replicas, env (e.g. payment DB_HOST)
+│   └── argocd/shop-app.yaml  # Argo CD Application: repo + path + namespace + sync policy
+├── infra/
+│   ├── kind/                 # kind cluster definition
+│   └── argocd/values.yaml    # Argo CD install settings (local)
 ├── observability/
 │   ├── values/               # Helm values: kube-prometheus-stack, loki, tempo, otel-collector
 │   ├── dashboards/           # Shop Health dashboard JSON + the ConfigMap that provisions it
@@ -93,6 +108,7 @@ for svc in checkout payment inventory loadgen; do kind load docker-image inciden
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
 helm repo add grafana https://grafana.github.io/helm-charts
 helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
+helm repo add argo https://argoproj.github.io/argo-helm
 helm repo update
 
 helm upgrade --install monitoring prometheus-community/kube-prometheus-stack -n observability --create-namespace -f observability/values/kube-prometheus-stack.yaml --wait --timeout 10m
@@ -102,22 +118,33 @@ helm upgrade --install otel-collector open-telemetry/opentelemetry-collector -n 
 kubectl apply -f observability/dashboards/shop-health-configmap.yaml
 ```
 
-**4. Services and load generator**
+**4. Argo CD, which then deploys the shop from Git**
 ```bash
-kubectl apply -f deploy/k8s/
-kubectl get pods -n shop
+helm upgrade --install argocd argo/argo-cd -n argocd --create-namespace -f infra/argocd/values.yaml --wait --timeout 10m
+kubectl apply -f deploy/argocd/shop-app.yaml
+kubectl get pods -n shop                         # postgres first, then the apps and loadgen
 kubectl logs -n shop deploy/loadgen --tail=3     # e.g. loadgen: {200: 40, 409: 5, 404: 5}
 ```
+The Application points at this repo on GitHub. In a fork, change `repoURL` in
+`deploy/argocd/shop-app.yaml` first.
 
 **5. Look**
 ```bash
 kubectl port-forward -n observability svc/monitoring-grafana 3000:80
+kubectl port-forward -n argocd svc/argocd-server 8081:80
+kubectl get secret -n argocd argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d; echo
 ```
-Open http://localhost:3000 (local login `admin` / `admin`) and go to **Dashboards → Shop Health**.
-Traffic is already flowing from the load generator. To dig deeper, use Explore:
+- Grafana: http://localhost:3000 (local login `admin` / `admin`) → **Dashboards → Shop Health**
+- Argo CD: http://localhost:8081 (`admin` / the password printed above) → the **shop** app tree
+
+To dig deeper, use Grafana Explore:
 - **Tempo:** TraceQL `{ resource.service.name = "checkout" && name = "POST /checkout" }`
 - **Loki:** `{k8s_namespace_name="shop"} != "/healthz"`
 - **Prometheus:** the RED queries in [`observability/queries.md`](observability/queries.md)
+
+**Change something:** edit `deploy/charts/shop/values.yaml`, run `helm lint deploy/charts/shop`,
+commit, push, then click **Refresh** on the shop app in Argo CD (otherwise it picks up the
+commit within about 3 minutes).
 
 **Tear down**
 ```bash
@@ -126,7 +153,7 @@ kind delete cluster --name incident-lab
 
 ---
 
-## Incident drill: payment loses its database
+## Incident drill 1: a `kubectl` change, before GitOps
 
 The design doc's headline scenario, run by hand with the load generator running.
 
@@ -154,42 +181,78 @@ checkout  POST /checkout     500   ← what the user sees
 ```
 The root cause is the deepest failing span whose children are healthy.
 
-**Fix it with a rollback**, the same action the agent will recommend:
-```bash
-kubectl rollout history deploy/payment -n shop
-kubectl rollout undo deploy/payment -n shop
-```
-The service recovered within seconds; the dashboard turned green after **about two minutes**,
-because measurement lags: metrics are exported every 15 s, error rates average over 1 minute,
-and the dashboard refreshes every 10 s. The agent must wait that long before declaring recovery.
+**Fixed with** `kubectl rollout undo deploy/payment -n shop`. The service recovered within
+seconds; the dashboard turned green after about two minutes, because measurement lags: metrics
+are exported every 15 s, error rates average over 1 minute, and the dashboard refreshes every 10 s.
 
-**What the drill exposed**
-- Neither the bad change nor the rollback left any record in Git. Nobody could tell later who
-  changed what. GitOps (next step) makes every change, including rollbacks, a commit.
-- A shallow health check hides real outages. Self-healing cannot fix a config error.
-- `rollout undo` creates a new revision with the old settings; history only moves forward.
+**What it exposed:** neither the bad change nor the rollback left any record in Git.
+
+---
+
+## Incident drill 2: a bad commit, with GitOps
+
+**Self-heal first.** With Argo CD managing the shop, the same `kubectl set env ... DB_HOST=wrong-db-host`
+was reverted automatically in about a second: Kubernetes events show the bad ReplicaSet scaled
+up to 1 and back to 0 in the same second, and no request reached a broken pod.
+
+**Then the realistic case: the bad change is in Git.**
+```yaml
+# deploy/charts/shop/values.yaml, commit f721c4a "Point payment at new database host"
+    env:
+      DB_HOST: payment-db   # no such Service exists
+```
+`helm lint` passed (the YAML is valid), Argo CD deployed it faithfully, and checkout errors rose
+to about 75–80%. **Argo CD showed Synced and Healthy the whole time**: the cluster matched Git and
+the pods passed their probes. "Deployed correctly" is not "working for users".
+
+**Diagnosis:** the error spike started right after the sync of a commit whose message mentions
+the database host; `git show f721c4a` showed the one-line change.
+
+**Fix:**
+```bash
+git revert f721c4a --no-edit && git push    # then Refresh in Argo CD
+```
+Argo CD synced the revert in seconds and Shop Health was green about 1–2 minutes later. Without
+the Refresh click, Argo CD would have found the commit on its own within about 3 minutes (it polls
+GitHub every 2 minutes plus up to 1 minute of jitter); production setups use a GitHub webhook instead.
+
+The history now records the mistake and the fix, with authors and times. This is exactly the
+action the agent's executor will take after a human approves it in Slack.
 
 ---
 
 ## Things learned along the way
 
+**Kubernetes and config**
 - **Duplicate YAML keys deploy silently.** A misplaced line set `PAYMENT_URL=checkout` with no
-  error from `kubectl`. Only the editor's Problems panel caught it, which is the same class of
-  bad config change the agent is meant to diagnose.
-- **ConfigMap changes need a restart.** Environment variables are read once at container start;
-  `kubectl rollout restart` applies them.
-- **Health checks drown real signal.** Probes made up about 90% of logs, metrics and traces.
+  error from `kubectl`. Only the editor's Problems panel caught it.
+- **ConfigMap changes need a restart.** Environment variables are read once at container start.
+- **A shallow health check hides real outages.** `/healthz` stays green while every charge fails,
+  so self-healing cannot fix a config error.
+- **History only moves forward.** `rollout undo` creates a new revision with old settings, just as
+  `git revert` creates a new commit.
+
+**Observability**
+- **Health checks drown real signal.** Probes made up about 90% of logs, metrics and traces;
   `OTEL_PYTHON_FASTAPI_EXCLUDED_URLS=healthz` removes them from telemetry.
-- **Percentiles are only as precise as the buckets.** Payment's real p95 is about 145 ms, but
-  the default histogram buckets (100–250 ms) make Prometheus estimate about 237 ms.
-- **`port-forward` to a Service sticks to one pod.** Real load balancing happens between
-  services; per-pod log prefixes (`kubectl logs --prefix`) show it.
-- **"No data" is not "zero".** With no failures, an error-rate query returns nothing and a panel
-  shows "No data" instead of 0%. `or vector(0)` (single value) and `or … * 0` (per service) fix it.
+- **Percentiles are only as precise as the buckets.** Payment's real p95 is about 145 ms, but the
+  default histogram buckets (100–250 ms) make Prometheus estimate about 237 ms.
+- **"No data" is not "zero".** `or vector(0)` (single value) and `or … * 0` (per service) fix it.
 - **Metrics reveal business logic.** Payment gets about 80% of checkout's traffic, because
   out-of-stock and unknown orders stop at inventory. A change in that ratio is itself evidence.
-- **Dashboards belong in Git too.** Exported JSON in a ConfigMap labeled `grafana_dashboard: "1"`
-  is loaded by Grafana's sidecar, so the dashboard survives a rebuilt cluster and changes are reviewed.
+- **`port-forward` to a Service sticks to one pod.** Real load balancing happens between services.
+
+**GitOps**
+- **Self-heal only protects what Git declares.** A brand-new env var added with `kubectl` was
+  ignored until `DB_HOST` was declared in the chart with a real value.
+- **An empty value cannot overwrite a real one.** Kubernetes drops `value: ""`, so declaring
+  `DB_HOST: ""` changed nothing; a one-off **Replace** sync was needed to clear it.
+- **A broken commit blocks every later sync.** A comment split across two lines made `values.yaml`
+  invalid, and Argo CD refused to deploy anything, including the fix. Run `helm lint` before
+  pushing; CI will enforce it later.
+- **Argo CD "Synced + Healthy" says nothing about users.** Error rates have to come from metrics.
+- **Polling is slow.** Without a webhook, a push takes up to about 3 minutes to be noticed; click
+  Refresh (or call the API) after pushing.
 
 ---
 
@@ -197,8 +260,8 @@ and the dashboard refreshes every 10 s. The agent must wait that long before dec
 
 | Phase | Scope | Status |
 |---|---|---|
-| 1. Platform | kind, services, OpenTelemetry, Prometheus/Loki/Tempo/Grafana, load generator and dashboard, **Helm chart and ArgoCD** | In progress (7 of 8 steps) |
-| 2. Alert to agent | Alert rules, Alertmanager webhook, agent skeleton, Postgres incident and audit tables | Planned |
+| 1. Platform | kind, services, OpenTelemetry, Prometheus/Loki/Tempo/Grafana, load generator and dashboard, Helm chart and Argo CD | **Done** |
+| 2. Alert to agent | Alert rules, Alertmanager webhook, agent skeleton, Postgres incident and audit tables | Next |
 | 3. Investigation | LangGraph agent with read-only tools for metrics, logs, traces, deploys and Kubernetes state | Planned |
 | 4. Slack and approval | Diagnosis in Slack, Approve/Reject, executor that rolls back through GitOps | Planned |
 | 5. Evaluation | 10 injected failure scenarios, scoring, offline evals in CI | Planned |
@@ -210,5 +273,5 @@ incident) will be published here, including the misses and why they happened.
 
 ---
 
-*Local development only: the Grafana password and plain-text in-cluster traffic are for a
-throwaway kind cluster, not a real environment.*
+*Local development only: the Grafana password, passwordless Postgres and plain-text in-cluster
+traffic are for a throwaway kind cluster, not a real environment.*
