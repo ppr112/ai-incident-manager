@@ -1,0 +1,16 @@
+{
+  "status": "firing",
+  "receiver": "incident-agent",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {"alertname": "CheckoutHighErrorRate", "service": "checkout", "severity": "critical"},
+      "annotations": {
+        "summary": "Checkout 5xx error rate above 5%",
+        "description": "82.60% of checkout requests are failing with 5xx errors."
+      },
+      "startsAt": "2026-11-30T14:25:43Z",
+      "fingerprint": "abc123"
+    }
+  ]
+}
