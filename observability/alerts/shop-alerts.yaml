@@ -1,0 +1,25 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: shop-alerts
+  namespace: observability
+  labels:
+    release: monitoring          # so the Prometheus from kube-prometheus-stack picks it up
+spec:
+  groups:
+    - name: shop.rules
+      rules:
+        - alert: CheckoutHighErrorRate
+          expr: |
+            sum(rate(http_server_duration_milliseconds_count{service_name="checkout", http_target!="/healthz", http_status_code=~"5.."}[1m]))
+            /
+            sum(rate(http_server_duration_milliseconds_count{service_name="checkout", http_target!="/healthz"}[1m]))
+            > 0.05
+          for: 2m
+          labels:
+            severity: critical
+            service: checkout
+          annotations:
+            summary: "Checkout 5xx error rate above 5%"
+            description: "{{ $value | humanizePercentage }} of checkout requests are failing with 5xx errors."
+            
