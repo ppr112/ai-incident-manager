@@ -1,0 +1,36 @@
+# Everything here can be changed without touching the templates.
+
+imageRepository: incident-lab      # images are incident-lab/<service>:<tag>
+
+otel:
+  endpoint: http://otel-collector.observability.svc.cluster.local:4317
+  metricExportIntervalMs: "15000"
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+services:
+  checkout:
+    tag: "0.1.0"
+    replicas: 2
+    env:
+      INVENTORY_URL: http://inventory
+      PAYMENT_URL: http://payment
+  inventory:
+    tag: "0.1.0"
+    replicas: 2
+    env: {}
+  payment:
+    tag: "0.1.0"
+    replicas: 2
+    env: {}
+
+loadgen:
+  enabled: true
+  tag: "0.1.0"
+  rps: "5"
+  targetUrl: http://checkout/checkout

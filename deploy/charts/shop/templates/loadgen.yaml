@@ -1,0 +1,33 @@
+{{- if .Values.loadgen.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loadgen
+  labels:
+    app: loadgen
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: loadgen
+  template:
+    metadata:
+      labels:
+        app: loadgen
+    spec:
+      containers:
+        - name: loadgen
+          image: "{{ .Values.imageRepository }}/loadgen:{{ .Values.loadgen.tag }}"
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: TARGET_URL
+              value: {{ .Values.loadgen.targetUrl | quote }}
+            - name: RPS
+              value: {{ .Values.loadgen.rps | quote }}
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+{{- end }}
