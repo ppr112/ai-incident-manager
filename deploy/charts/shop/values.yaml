@@ -28,8 +28,8 @@ services:
     tag: "0.1.0"
     replicas: 2
     env: 
-      DB_HOST: ""            # declared on purpose: no
-database yet (simulated mode)      
+      DB_HOST: ""            # declared on purpose: no database yet (simulated mode)
+     
 
 loadgen:
   enabled: true
