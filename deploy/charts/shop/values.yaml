@@ -27,7 +27,9 @@ services:
   payment:
     tag: "0.1.0"
     replicas: 2
-    env: {}
+    env: 
+      DB_HOST: ""            # declared on purpose: no
+database yet (simulated mode)      
 
 loadgen:
   enabled: true
