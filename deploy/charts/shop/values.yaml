@@ -25,7 +25,7 @@ services:
     replicas: 2
     env: {}
   payment:
-    tag: "0.1.0"
+    tag: "0.2.0"
     replicas: 2
     env: 
       DB_HOST: postgres           # the Service name of the database
