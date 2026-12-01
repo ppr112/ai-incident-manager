@@ -1,10 +1,11 @@
-from opentelemetry import trace
-from opentelemetry.trace import Status, StatusCode
 import os
 import random
 import socket
 import time
+import logging
 
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
@@ -14,6 +15,10 @@ app = FastAPI(title="payment")
 DB_HOST = os.getenv("DB_HOST")  # not set = simulated mode
 DB_PORT = int(os.getenv("DB_PORT", "5432"))
 tracer = trace.get_tracer("payment")
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
+)
+log = logging.getLogger("payment")
 
 
 class ChargeRequest(BaseModel):
@@ -33,6 +38,7 @@ def check_db():
             with socket.create_connection((DB_HOST, DB_PORT), timeout=2):
                 pass
         except OSError as e:
+            log.error("database unreachable at %s:%s: %s", DB_HOST, DB_PORT, e)
             span.record_exception(e)  # attaches the real error + stack trace
             span.set_status(Status(StatusCode.ERROR, str(e)))
             raise HTTPException(
