@@ -18,6 +18,9 @@ ERROR_FILTER = r'(?i)error|exception|refused|unreachable|timeout|" 5[0-9][0-9] '
 def _normalize(line: str) -> str:
     """Make similar lines identical so they can be counted as one pattern."""
     line = re.sub(
+        r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}[.,]\d+", "<time>", line
+    )  # 2026-12-01 14:39:39,426
+    line = re.sub(
         r"\d+\.\d+\.\d+\.\d+(:\d+)?", "<ip>", line
     )  # 10.244.1.9:49974 -> <ip>
     line = re.sub(r"\b[0-9a-f]{8,}\b", "<id>", line)  # trace IDs, hashes

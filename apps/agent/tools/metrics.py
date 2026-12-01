@@ -47,7 +47,15 @@ def fetch_metrics(window_minutes: int = 30) -> dict:
             for service in sorted(set(now) | set(worst)):
                 result.setdefault(service, {})[name] = {
                     "now": _clean(now.get(service)),
-                    f"max_last_{window_minutes}m": _clean(worst.get(service)),
+                    f"max_last_{window_minutes}m": _clean(
+                        max(
+                            v
+                            for v in (now.get(service), worst.get(service))
+                            if v is not None
+                        )
+                        if (service in now or service in worst)
+                        else None
+                    ),
                 }
     return result
 
