@@ -1,8 +1,9 @@
 image:
   repository: incident-lab/agent
-  tag: "0.1.0"
+  tag: "0.2.0"
 
-replicas: 1   # must stay 1 while incidents are kept in memory (Postgres comes in Step 7)
+replicas: 1   # state now lives in Postgres, so this could be scaled up later
+databaseUrl: postgresql://postgres@incident-db:5432/incidents
 
 resources:
   requests:
