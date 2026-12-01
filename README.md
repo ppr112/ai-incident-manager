@@ -4,11 +4,11 @@ An AI assistant that investigates Kubernetes production incidents. When an alert
 gathers metrics, logs, traces and deploy history, names the likely root cause with evidence,
 and proposes a fix that **a human must approve** before anything runs.
 
-**Status:** Phase 1 (platform) complete. The cluster, three instrumented services, a full
-observability stack, steady in-cluster traffic, a "Shop Health" dashboard kept as code, and
-GitOps with Argo CD are all in place. Two incident drills have been run by hand: a `kubectl`
-change rolled back with `kubectl`, and a bad commit fixed with `git revert`. Everything runs
-locally on kind. Next: alerts that wake up the agent (Phase 2).
+**Status:** Phases 1 and 2 complete. The platform (cluster, instrumented services, observability,
+GitOps) is in place, and outages are now detected without anyone watching: a Prometheus alert
+reaches the incident agent through Alertmanager, and the agent records the incident and every
+action on it in Postgres, with an append-only audit log. Everything runs locally on kind.
+Next: the agent investigates the incident with an LLM (Phase 3).
 
 ---
 
@@ -40,6 +40,17 @@ scale, open a ticket), run only after approval in Slack, go through Git, and are
 │ 2 replicas each, probes,  │ ─stdout─►│ adds k8s metadata      │   Prometheus ─► Alertmanager
 │ resource limits           │          └────────────────────────┘
 └───────────────────────────┘
+                                         Prometheus rule CheckoutHighErrorRate (5xx > 5% for 2m)
+                                                │ fires
+                                                ▼
+                                         Alertmanager ── webhook ──► agent namespace
+                                                                    ┌──────────────────────────┐
+                                                                    │ incident-agent (FastAPI) │
+                                                                    │   └─► incident-db        │
+                                                                    │       incidents          │
+                                                                    │       audit_log (append- │
+                                                                    │       only)              │
+                                                                    └──────────────────────────┘
 ```
 
 | Component | What it is |
@@ -58,6 +69,10 @@ scale, open a ticket), run only after approval in Slack, go through Git, and are
 | **Loki** | Single-binary log store, receives logs over OTLP |
 | **Tempo** | Single-binary trace store |
 | **Grafana** | One UI for all three, with Prometheus, Loki and Tempo data sources provisioned from values files |
+| **Alert rule** | `CheckoutHighErrorRate`: checkout's 5xx share above 5% for 2 minutes, as a `PrometheusRule` in Git. Labels `severity=critical`, `service=checkout`; the description carries the live error rate |
+| **Alertmanager routing** | Only `CheckoutHighErrorRate` goes to the agent's webhook (with `send_resolved`); everything else, such as Watchdog and kind's false clock alarms, goes nowhere. Grouped by alert and service, 30 s group wait, 5 min group interval |
+| **incident-agent** | FastAPI service in its own namespace, chart and Argo CD app, so reverting a shop change can never touch it. Receives Alertmanager webhooks, opens and resolves incidents, writes an audit row for every change in the same transaction. Endpoints: `/alerts`, `/incidents`, `/incidents/{id}/audit` |
+| **incident-db** | Postgres on a persistent volume. `incidents` has a partial unique index (one open incident per alert fingerprint), so the database enforces deduplication. `audit_log` rejects every `UPDATE` and `DELETE` through a trigger |
 | **Shop Health dashboard** | Six panels read top to bottom: checkout error rate (green/yellow/red at 1% and 5%), requests per second, 5xx rate by service with a 5% line, p95 latency with a 500 ms line, pod restarts, and 5xx log lines. Stored as JSON in Git and loaded by Grafana's dashboard sidecar from a labeled ConfigMap |
 
 Configuration lives outside the images: service URLs, the database host and OpenTelemetry
@@ -70,17 +85,20 @@ in kind, or on EKS.
 
 ```
 ai-incident-manager/
-├── apps/                     # checkout, payment, inventory (FastAPI + OpenTelemetry), loadgen
-│   └── <service>/            #   main.py, requirements.txt, Dockerfile
+├── apps/                     # checkout, payment, inventory (FastAPI + OpenTelemetry), loadgen, agent
+│   ├── <service>/            #   main.py, requirements.txt, Dockerfile
+│   └── agent/sample_alert.json  # an Alertmanager webhook payload for testing
 ├── deploy/
 │   ├── charts/shop/          # Helm chart: Deployments, Services, OTel ConfigMap, Postgres, loadgen
 │   │   └── values.yaml       #   the knobs: tags, replicas, env (e.g. payment DB_HOST)
-│   └── argocd/shop-app.yaml  # Argo CD Application: repo + path + namespace + sync policy
+│   ├── charts/agent/         # Helm chart: incident-agent, incident-db, schema ConfigMap, PVC
+│   └── argocd/               # Argo CD Applications: shop-app.yaml, agent-app.yaml
 ├── infra/
 │   ├── kind/                 # kind cluster definition
 │   └── argocd/values.yaml    # Argo CD install settings (local)
 ├── observability/
-│   ├── values/               # Helm values: kube-prometheus-stack, loki, tempo, otel-collector
+│   ├── values/               # Helm values: kube-prometheus-stack (incl. Alertmanager routing), loki, tempo, otel-collector
+│   ├── alerts/               # PrometheusRule: CheckoutHighErrorRate
 │   ├── dashboards/           # Shop Health dashboard JSON + the ConfigMap that provisions it
 │   └── queries.md            # RED queries (rate, errors, p95) and LogQL
 └── otel-local.env            # tracing settings for running services outside the cluster
@@ -101,6 +119,7 @@ kind create cluster --config infra/kind/kind-config.yaml
 ```bash
 for svc in checkout payment inventory loadgen; do docker build -t incident-lab/$svc:0.1.0 apps/$svc; done
 for svc in checkout payment inventory loadgen; do kind load docker-image incident-lab/$svc:0.1.0 --name incident-lab; done
+docker build -t incident-lab/agent:0.2.0 apps/agent && kind load docker-image incident-lab/agent:0.2.0 --name incident-lab
 ```
 
 **3. Observability stack**
@@ -116,12 +135,14 @@ helm upgrade --install loki grafana/loki -n observability -f observability/value
 helm upgrade --install tempo grafana/tempo -n observability -f observability/values/tempo.yaml --wait --timeout 10m
 helm upgrade --install otel-collector open-telemetry/opentelemetry-collector -n observability -f observability/values/otel-collector.yaml --wait --timeout 5m
 kubectl apply -f observability/dashboards/shop-health-configmap.yaml
+kubectl apply -f observability/alerts/shop-alerts.yaml
 ```
 
-**4. Argo CD, which then deploys the shop from Git**
+**4. Argo CD, which then deploys the shop and the agent from Git**
 ```bash
 helm upgrade --install argocd argo/argo-cd -n argocd --create-namespace -f infra/argocd/values.yaml --wait --timeout 10m
-kubectl apply -f deploy/argocd/shop-app.yaml
+kubectl apply -f deploy/argocd/shop-app.yaml -f deploy/argocd/agent-app.yaml
+kubectl get pods -n agent                        # incident-db first, then incident-agent
 kubectl get pods -n shop                         # postgres first, then the apps and loadgen
 kubectl logs -n shop deploy/loadgen --tail=3     # e.g. loadgen: {200: 40, 409: 5, 404: 5}
 ```
@@ -221,6 +242,44 @@ action the agent's executor will take after a human approves it in Slack.
 
 ---
 
+## From outage to incident record, with nobody watching (Phase 2)
+
+The same bad commit, now with alerting and the agent in place:
+
+```
+bad commit → Argo CD → payment breaks → CheckoutHighErrorRate pending → firing (after 2 min)
+           → Alertmanager (30 s group wait) → POST /alerts → incident row + audit row
+git revert → recovery → alert resolved → Alertmanager (next 5 min group update) → incident resolved + audit row
+```
+
+The record of that run, straight from `incident-db`:
+
+| Column | Value (UTC) | Meaning |
+|---|---|---|
+| `started_at` | 05:32:13 | When the alert fired (errors had started about 2 minutes earlier) |
+| `opened_at` | 05:32:54 | When the agent recorded it: 41 s later (group wait + delivery) |
+| `resolved_at` | 05:43:41 | When the agent heard it was over, including the 5 min group interval |
+| `description` | 76.34% of checkout requests are failing with 5xx errors. | Filled in by Prometheus at firing time |
+
+```
+audit_log: incident_opened (alertmanager) → incident_resolved (alertmanager)
+```
+
+Time from breakage to an incident record: about 4–4.5 minutes, almost all of it deliberate
+(metrics averaging, the 2-minute `for`, the 30-second group wait), so a short blip never
+opens an incident.
+
+**Proving the guarantees**
+- **Persistence:** the agent was restarted and returned the same incidents from `/incidents`.
+- **Deduplication:** a repeated firing alert opened nothing new; the partial unique index refused it.
+  (It still used up an ID, so incident numbers have gaps. Postgres sequences never roll back.)
+- **Append-only:** `UPDATE audit_log` and `DELETE FROM audit_log` both fail with
+  `audit_log is append-only`, even as the `postgres` superuser. The trigger stops mistakes and
+  buggy code; a superuser could still drop the trigger, so production setups add a limited
+  database role and write-once log storage.
+
+---
+
 ## Things learned along the way
 
 **Kubernetes and config**
@@ -253,6 +312,21 @@ action the agent's executor will take after a human approves it in Slack.
 - **Argo CD "Synced + Healthy" says nothing about users.** Error rates have to come from metrics.
 - **Polling is slow.** Without a webhook, a push takes up to about 3 minutes to be noticed; click
   Refresh (or call the API) after pushing.
+- **Sync waves can deadlock.** A Deployment in wave −1 waited forever for a volume claim in wave 0
+  that Argo CD would only create after wave −1 was healthy. Dependencies go in earlier waves.
+
+**Alerting and the agent**
+- **`for:` trades speed for calm.** Two minutes of continuous errors are required, checked every
+  30 s, so firing takes 2–2.5 minutes after pending. A single good evaluation resets the timer.
+- **A rule page shows the template; the alert shows the values.** `{{ $value | humanizePercentage }}`
+  is filled in on the alert instance, which is what Alertmanager forwards.
+- **Not every firing alert is an incident.** Watchdog always fires (a heartbeat) and kind's nodes
+  fire false clock alarms. Routing decides what reaches the agent.
+- **"Resolved" arrives late by design.** Alertmanager batches updates per group, so the agent hears
+  about recovery up to 5 minutes after the dashboard turns green.
+- **YAML under the wrong parent is silent.** An Alertmanager config block pasted inside
+  `alertmanagerSpec` made it lose its resource requests with no error. Folding in the editor and
+  checking the live object (`kubectl get … -o jsonpath`) catch it.
 
 ---
 
@@ -261,8 +335,8 @@ action the agent's executor will take after a human approves it in Slack.
 | Phase | Scope | Status |
 |---|---|---|
 | 1. Platform | kind, services, OpenTelemetry, Prometheus/Loki/Tempo/Grafana, load generator and dashboard, Helm chart and Argo CD | **Done** |
-| 2. Alert to agent | Alert rules, Alertmanager webhook, agent skeleton, Postgres incident and audit tables | Next |
-| 3. Investigation | LangGraph agent with read-only tools for metrics, logs, traces, deploys and Kubernetes state | Planned |
+| 2. Alert to agent | Alert rules, Alertmanager webhook, agent skeleton, Postgres incident and audit tables | **Done** |
+| 3. Investigation | LangGraph agent with read-only tools for metrics, logs, traces, deploys and Kubernetes state | Next |
 | 4. Slack and approval | Diagnosis in Slack, Approve/Reject, executor that rolls back through GitOps | Planned |
 | 5. Evaluation | 10 injected failure scenarios, scoring, offline evals in CI | Planned |
 | 6. AWS | Terraform for VPC, EKS, ECR, IRSA; CI/CD with Trivy and cosign | Planned |
@@ -273,5 +347,5 @@ incident) will be published here, including the misses and why they happened.
 
 ---
 
-*Local development only: the Grafana password, passwordless Postgres and plain-text in-cluster
-traffic are for a throwaway kind cluster, not a real environment.*
+*Local development only: the Grafana password, passwordless Postgres databases and plain-text
+in-cluster traffic are for a throwaway kind cluster, not a real environment.*
