@@ -1,0 +1,79 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: incident-db-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: {{ .Values.db.storage }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: incident-db
+  labels:
+    app: incident-db
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate              # the disk can only be attached to one pod at a time
+  selector:
+    matchLabels:
+      app: incident-db
+  template:
+    metadata:
+      labels:
+        app: incident-db
+    spec:
+      containers:
+        - name: postgres
+          image: {{ .Values.db.image | quote }}
+          env:
+            - name: POSTGRES_HOST_AUTH_METHOD
+              value: trust      # no password: local demo only
+            - name: POSTGRES_DB
+              value: incidents
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres", "-d", "incidents"]
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: schema
+              mountPath: /docker-entrypoint-initdb.d
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: incident-db-data
+        - name: schema
+          configMap:
+            name: incident-db-schema
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: incident-db
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  selector:
+    app: incident-db
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres

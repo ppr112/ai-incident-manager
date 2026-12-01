@@ -1,0 +1,43 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: incident-db-schema
+data:
+  01-schema.sql: |
+    CREATE TABLE incidents (
+      id           BIGSERIAL PRIMARY KEY,
+      fingerprint  TEXT NOT NULL,
+      alertname    TEXT NOT NULL,
+      service      TEXT,
+      severity     TEXT,
+      summary      TEXT,
+      description  TEXT,
+      status       TEXT NOT NULL CHECK (status IN ('open', 'resolved')),
+      started_at   TIMESTAMPTZ NOT NULL,
+      opened_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+      resolved_at  TIMESTAMPTZ
+    );
+
+    -- At most one OPEN incident per alert: the database itself enforces deduplication
+    CREATE UNIQUE INDEX one_open_incident_per_alert
+      ON incidents (fingerprint) WHERE status = 'open';
+
+    CREATE TABLE audit_log (
+      id           BIGSERIAL PRIMARY KEY,
+      at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+      incident_id  BIGINT REFERENCES incidents(id),
+      actor        TEXT NOT NULL,   -- who did it: alertmanager, agent, a person's name
+      action       TEXT NOT NULL,   -- what: incident_opened, incident_resolved, ...
+      details      JSONB NOT NULL DEFAULT '{}'
+    );
+
+    -- Append-only: refuse any UPDATE or DELETE on the audit log
+    CREATE FUNCTION audit_log_is_append_only() RETURNS trigger AS $$
+    BEGIN
+      RAISE EXCEPTION 'audit_log is append-only';
+    END;
+    $$ LANGUAGE plpgsql;
+
+    CREATE TRIGGER audit_log_no_changes
+      BEFORE UPDATE OR DELETE ON audit_log
+      FOR EACH ROW EXECUTE FUNCTION audit_log_is_append_only();
