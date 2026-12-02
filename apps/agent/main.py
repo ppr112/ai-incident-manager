@@ -260,3 +260,10 @@ def incident_investigation(incident_id: int):
             (incident_id,),
         )
         return cur.fetchone() or {"status": "none"}
+
+
+@app.post("/incidents/{incident_id}/investigate")
+def reinvestigate(incident_id: int, background: BackgroundTasks):
+    """Run a fresh investigation for an existing incident (e.g. after improving the agent)."""
+    background.add_task(investigate, incident_id)
+    return {"investigating": incident_id}

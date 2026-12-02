@@ -46,16 +46,22 @@ class Hypothesis(BaseModel):
 
 
 def _flatten(obj) -> str:
-    """All string and number values in the evidence, one per line, for quote checking."""
+    """Every value in the evidence, one per line, and also as 'key: value' for simple values."""
     if isinstance(obj, dict):
-        return "\n".join(_flatten(v) for v in obj.values())
+        return "\n".join(
+            _flatten(v) if isinstance(v, (dict, list)) else f"{k}: {v}\n{v}"
+            for k, v in obj.items()
+        )
     if isinstance(obj, list):
         return "\n".join(_flatten(v) for v in obj)
     return "" if obj is None else str(obj)
 
 
 def _norm(text: str) -> str:
-    return re.sub(r"\s+", " ", text.replace('\\"', '"')).strip().lower()
+    """Ignore quote marks and extra spaces, so '"now": 1.0' matches 'now: 1.0'."""
+    return (
+        re.sub(r"\s+", " ", text.replace('\\"', '"').replace('"', "")).strip().lower()
+    )
 
 
 def _ungrounded(h: Hypothesis, evidence_text: str) -> list[str]:
@@ -112,7 +118,9 @@ def hypothesize(evidence: dict) -> dict:
         bad = _ungrounded(hypothesis, evidence_text)
         attempts, usage = 2, usage + [response.usage]
 
-    if bad or not hypothesis.citations:
+        # Keep the claims we can verify; only distrust the whole diagnosis if too little is left
+    hypothesis.citations = [c for c in hypothesis.citations if c.quote not in bad]
+    if len(hypothesis.citations) < 2:
         hypothesis.confidence = "low"
         hypothesis.needs_human_investigation = True
 
