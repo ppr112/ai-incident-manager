@@ -10,6 +10,8 @@ from typing import Annotated
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel
 from hypothesis import hypothesize
+from impact import assess_impact
+from recommend import recommend
 
 from tools.deploys import fetch_deploys
 from tools.k8s import describe_k8s
@@ -31,6 +33,8 @@ class IncidentState(BaseModel):
     tool_runs: Annotated[list[dict], operator.add] = []
     evidence: dict | None = None
     hypothesis: dict | None = None
+    impact: dict | None = None
+    recommendation: dict | None = None
 
 
 def _safe(name, fn, **kwargs):
@@ -121,6 +125,23 @@ def hypothesize_root_cause(s: IncidentState):
     return {"hypothesis": result}
 
 
+def assess_impact_node(s: IncidentState):
+    return {"impact": assess_impact(s.evidence)}
+
+
+def recommend_remediation(s: IncidentState):
+    """The third LLM node: one action from the allowlist, validated in code."""
+    try:
+        result = recommend(s.hypothesis or {}, s.impact or {}, s.evidence or {})
+    except Exception as e:  # noqa: BLE001
+        result = {
+            "action": "open_ticket",
+            "reason": f"recommendation failed: {type(e).__name__}: {e}",
+            "requires_approval": False,
+        }
+    return {"recommendation": result}
+
+
 # --- Wire the graph ---
 builder = StateGraph(IncidentState)
 gather_nodes = {
@@ -135,9 +156,17 @@ for name, fn in gather_nodes.items():
     builder.add_edge(START, name)  # fan out: all start together
 builder.add_node("assemble_evidence", assemble_evidence)
 builder.add_edge(list(gather_nodes), "assemble_evidence")  # fan in: wait for all five
+
 builder.add_node("hypothesize_root_cause", hypothesize_root_cause)
-builder.add_edge("assemble_evidence", "hypothesize_root_cause")
-builder.add_edge("hypothesize_root_cause", END)
+builder.add_node("assess_impact", assess_impact_node)
+builder.add_edge("assemble_evidence", "hypothesize_root_cause")  # these two run
+builder.add_edge("assemble_evidence", "assess_impact")  # side by side
+
+builder.add_node("recommend_remediation", recommend_remediation)
+builder.add_edge(
+    ["hypothesize_root_cause", "assess_impact"], "recommend_remediation"
+)  # waits for both
+builder.add_edge("recommend_remediation", END)
 graph = builder.compile()
 
 
@@ -153,8 +182,9 @@ if __name__ == "__main__":
     print(
         json.dumps(
             {
-                "suspect_services": final["evidence"]["suspect_services"],
                 "hypothesis": final["hypothesis"],
+                "impact": final["impact"],
+                "recommendation": final["recommendation"],
             },
             indent=2,
             default=str,
