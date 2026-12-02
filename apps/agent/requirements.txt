@@ -4,3 +4,4 @@ psycopg[binary]
 httpx
 kubernetes
 langgraph
+anthropic

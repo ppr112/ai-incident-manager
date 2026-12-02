@@ -65,11 +65,18 @@ def fetch_deploys(hours: int = 2) -> dict:
                 "argoproj.io", "v1alpha1", ARGOCD_NAMESPACE, "applications", app
             )
             repo_url = obj["spec"]["source"]["repoURL"]
-            for entry in obj.get("status", {}).get("history", []):
+            history = sorted(
+                obj.get("status", {}).get("history", []),
+                key=lambda e: e["deployedAt"],
+                reverse=True,
+            )
+            for i, entry in enumerate(history):
                 deployed_at = datetime.fromisoformat(
                     entry["deployedAt"].replace("Z", "+00:00")
                 )
-                if deployed_at < since:
+                if (
+                    deployed_at < since and i >= 3
+                ):  # always keep the 3 most recent deploys
                     continue
                 initiated = entry.get("initiatedBy", {})
                 deploys.append(

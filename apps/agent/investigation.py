@@ -9,6 +9,7 @@ from typing import Annotated
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel
+from hypothesis import hypothesize
 
 from tools.deploys import fetch_deploys
 from tools.k8s import describe_k8s
@@ -29,6 +30,7 @@ class IncidentState(BaseModel):
     # Five nodes add to this list at the same time; operator.add merges their entries
     tool_runs: Annotated[list[dict], operator.add] = []
     evidence: dict | None = None
+    hypothesis: dict | None = None
 
 
 def _safe(name, fn, **kwargs):
@@ -107,6 +109,18 @@ def assemble_evidence(s: IncidentState):
     return {"evidence": evidence}
 
 
+def hypothesize_root_cause(s: IncidentState):
+    """The first of the three LLM nodes in the design."""
+    try:
+        result = hypothesize(s.evidence)
+    except Exception as e:  # noqa: BLE001 - record any failure, don't crash the investigation
+        result = {
+            "error": f"{type(e).__name__}: {e}",
+            "needs_human_investigation": True,
+        }
+    return {"hypothesis": result}
+
+
 # --- Wire the graph ---
 builder = StateGraph(IncidentState)
 gather_nodes = {
@@ -121,7 +135,9 @@ for name, fn in gather_nodes.items():
     builder.add_edge(START, name)  # fan out: all start together
 builder.add_node("assemble_evidence", assemble_evidence)
 builder.add_edge(list(gather_nodes), "assemble_evidence")  # fan in: wait for all five
-builder.add_edge("assemble_evidence", END)
+builder.add_node("hypothesize_root_cause", hypothesize_root_cause)
+builder.add_edge("assemble_evidence", "hypothesize_root_cause")
+builder.add_edge("hypothesize_root_cause", END)
 graph = builder.compile()
 
 
@@ -134,4 +150,13 @@ if __name__ == "__main__":
         "started_at": datetime.now(timezone.utc).isoformat(),
     }
     final = graph.invoke({"incident": incident, "window_minutes": window})
-    print(json.dumps(final["evidence"], indent=2, default=str))
+    print(
+        json.dumps(
+            {
+                "suspect_services": final["evidence"]["suspect_services"],
+                "hypothesis": final["hypothesis"],
+            },
+            indent=2,
+            default=str,
+        )
+    )
