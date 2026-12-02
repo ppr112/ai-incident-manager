@@ -52,6 +52,43 @@ def _github_commit(http, repo_url: str, sha: str) -> dict:
     }
 
 
+def _github_compare(http, repo_url: str, base: str, head: str, path: str) -> dict:
+    """All commits and the combined diff between two deployed revisions, limited to `path`."""
+    match = re.search(r"github\.com[/:]([^/]+)/([^/.]+)", repo_url)
+    if not match:
+        return {"error": "not a GitHub repo"}
+    owner, repo = match.groups()
+    resp = http.get(
+        f"https://api.github.com/repos/{owner}/{repo}/compare/{base}...{head}",
+        headers={"Accept": "application/vnd.github+json"},
+    )
+    if resp.status_code != 200:
+        return {"error": f"GitHub API returned {resp.status_code}"}
+    data = resp.json()
+    return {
+        "commits": [
+            {
+                "sha": c["sha"][:7],
+                "message": c["commit"]["message"].splitlines()[0],
+                "author": c["commit"]["author"]["name"],
+            }
+            for c in data.get("commits", [])
+        ],
+        "files": [
+            {
+                "file": f["filename"],
+                "patch": "\n".join(
+                    (f.get("patch") or "").splitlines()[:MAX_PATCH_LINES]
+                ),
+            }
+            for f in data.get("files", [])
+            if f["filename"].startswith(
+                path
+            )  # only this app's chart, e.g. deploy/charts/shop
+        ],
+    }
+
+
 def fetch_deploys(hours: int = 2) -> dict:
     """Every Argo CD sync of the watched apps in the last `hours`, newest first, with its commit."""
     _load_kube_config()
@@ -65,6 +102,7 @@ def fetch_deploys(hours: int = 2) -> dict:
                 "argoproj.io", "v1alpha1", ARGOCD_NAMESPACE, "applications", app
             )
             repo_url = obj["spec"]["source"]["repoURL"]
+            app_path = obj["spec"]["source"]["path"]  # e.g. "deploy/charts/shop"
             history = sorted(
                 obj.get("status", {}).get("history", []),
                 key=lambda e: e["deployedAt"],
@@ -87,7 +125,17 @@ def fetch_deploys(hours: int = 2) -> dict:
                         "initiated_by": "automated sync"
                         if initiated.get("automated")
                         else initiated.get("username", "unknown"),
-                        "commit": _github_commit(http, repo_url, entry["revision"]),
+                        "changes": (
+                            _github_compare(
+                                http,
+                                repo_url,
+                                history[i + 1]["revision"],
+                                entry["revision"],
+                                app_path,
+                            )
+                            if i + 1 < len(history)
+                            else _github_commit(http, repo_url, entry["revision"])
+                        ),
                     }
                 )
 
