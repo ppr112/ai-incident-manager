@@ -1,12 +1,16 @@
 import json
 import logging
 import os
-from datetime import datetime
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
 import psycopg
-from fastapi import FastAPI
+from fastapi import BackgroundTasks, FastAPI
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 from pydantic import BaseModel
+
+from investigation import graph  # NEW: the LangGraph investigation
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("agent")
@@ -15,12 +19,39 @@ DATABASE_URL = os.getenv(
     "DATABASE_URL", "postgresql://postgres@localhost:5432/incidents"
 )
 
-app = FastAPI(title="incident-agent")
+# NEW: idempotent migration - safe to run on every start
+MIGRATION = """
+CREATE TABLE IF NOT EXISTS investigations (
+  id             BIGSERIAL PRIMARY KEY,
+  incident_id    BIGINT NOT NULL REFERENCES incidents(id),
+  status         TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed')),
+  started_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  finished_at    TIMESTAMPTZ,
+  hypothesis     JSONB,
+  impact         JSONB,
+  recommendation JSONB,
+  evidence       JSONB
+);
+"""
 
 
-# --- What Alertmanager sends (only the fields we use; extra fields are ignored) ---
+def connect():
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+
+
+@asynccontextmanager
+async def lifespan(_app):  # NEW: runs once at startup
+    with connect() as conn:
+        conn.execute(MIGRATION)
+    log.info("database migration applied")
+    yield
+
+
+app = FastAPI(title="incident-agent", lifespan=lifespan)
+
+
 class Alert(BaseModel):
-    status: str  # "firing" or "resolved"
+    status: str
     labels: dict[str, str]
     annotations: dict[str, str] = {}
     startsAt: datetime
@@ -33,15 +64,89 @@ class AlertmanagerWebhook(BaseModel):
     alerts: list[Alert]
 
 
-def connect():
-    # One connection per request: simple and fine at our volume
-    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+def _json(value):
+    """Store any Python value as JSONB (datetimes become strings)."""
+    return Jsonb(value, dumps=lambda v: json.dumps(v, default=str))
 
 
 def audit(cur, incident_id, actor, action, details):
     cur.execute(
         "INSERT INTO audit_log (incident_id, actor, action, details) VALUES (%s, %s, %s, %s)",
-        (incident_id, actor, action, json.dumps(details)),
+        (incident_id, actor, action, json.dumps(details, default=str)),
+    )
+
+
+def investigate(incident_id: int):  # NEW: runs in the background
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT * FROM incidents WHERE id = %s", (incident_id,))
+        inc = cur.fetchone()
+        cur.execute(
+            "INSERT INTO investigations (incident_id, status) VALUES (%s, 'running') RETURNING id",
+            (incident_id,),
+        )
+        investigation_id = cur.fetchone()["id"]
+        audit(
+            cur,
+            incident_id,
+            "agent",
+            "investigation_started",
+            {"investigation_id": investigation_id},
+        )
+
+    # Look back from a little before the incident started (15-120 minutes)
+    since_start = (datetime.now(timezone.utc) - inc["started_at"]).total_seconds() / 60
+    window = int(min(120, max(15, since_start + 10)))
+    incident = {
+        k: inc[k]
+        for k in ("id", "alertname", "service", "severity", "summary", "description")
+    }
+    incident["started_at"] = inc["started_at"].isoformat()
+
+    log.info("investigating incident #%s (window %s min)", incident_id, window)
+    try:
+        final, status = (
+            graph.invoke({"incident": incident, "window_minutes": window}),
+            "completed",
+        )
+    except Exception as e:  # noqa: BLE001 - a failed investigation is recorded, not lost
+        final, status = {"error": f"{type(e).__name__}: {e}"}, "failed"
+
+    hypothesis = final.get("hypothesis") or {}
+    recommendation = final.get("recommendation") or {}
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            """UPDATE investigations SET status = %s, finished_at = now(),
+                 hypothesis = %s, impact = %s, recommendation = %s, evidence = %s
+               WHERE id = %s""",
+            (
+                status,
+                _json(hypothesis),
+                _json(final.get("impact")),
+                _json(recommendation),
+                _json(final.get("evidence") or final),
+                investigation_id,
+            ),
+        )
+        audit(
+            cur,
+            incident_id,
+            "agent",
+            "diagnosis_recorded",
+            {
+                "investigation_id": investigation_id,
+                "status": status,
+                "root_cause": hypothesis.get("root_cause"),
+                "confidence": hypothesis.get("confidence"),
+                "recommended_action": recommendation.get("action"),
+                "revert_commit": recommendation.get("revert_commit"),
+            },
+        )
+    log.warning(
+        "DIAGNOSIS #%s: %s (confidence %s) -> recommend %s",
+        incident_id,
+        hypothesis.get("root_cause"),
+        hypothesis.get("confidence"),
+        recommendation.get("action"),
     )
 
 
@@ -51,8 +156,8 @@ def healthz():
 
 
 @app.post("/alerts")
-def receive_alerts(payload: AlertmanagerWebhook):
-    # "with connect()" = one transaction: everything below is saved together, or not at all
+def receive_alerts(payload: AlertmanagerWebhook, background: BackgroundTasks):
+    opened = []  # NEW: incidents to investigate
     with connect() as conn, conn.cursor() as cur:
         for alert in payload.alerts:
             name = alert.labels.get("alertname", "unknown")
@@ -103,14 +208,12 @@ def receive_alerts(payload: AlertmanagerWebhook):
                     service,
                     alert.annotations.get("description", ""),
                 )
+                opened.append(row["id"])
 
             elif alert.status == "resolved":
                 cur.execute(
-                    """
-                    UPDATE incidents SET status = 'resolved', resolved_at = now()
-                    WHERE fingerprint = %s AND status = 'open'
-                    RETURNING id
-                    """,
+                    """UPDATE incidents SET status = 'resolved', resolved_at = now()
+                       WHERE fingerprint = %s AND status = 'open' RETURNING id""",
                     (alert.fingerprint,),
                 )
                 row = cur.fetchone()
@@ -126,7 +229,10 @@ def receive_alerts(payload: AlertmanagerWebhook):
                         "INCIDENT RESOLVED #%s: %s on %s", row["id"], name, service
                     )
 
-    return {"received": len(payload.alerts)}
+    # NEW: start investigations only after the incident rows are committed (the "with" block ended)
+    for incident_id in opened:
+        background.add_task(investigate, incident_id)
+    return {"received": len(payload.alerts), "investigating": opened}
 
 
 @app.get("/incidents")
@@ -143,3 +249,14 @@ def incident_audit(incident_id: int):
             "SELECT * FROM audit_log WHERE incident_id = %s ORDER BY id", (incident_id,)
         )
         return cur.fetchall()
+
+
+@app.get("/incidents/{incident_id}/investigation")  # NEW
+def incident_investigation(incident_id: int):
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT id, status, started_at, finished_at, hypothesis, impact, recommendation
+                       FROM investigations WHERE incident_id = %s ORDER BY id DESC LIMIT 1""",
+            (incident_id,),
+        )
+        return cur.fetchone() or {"status": "none"}

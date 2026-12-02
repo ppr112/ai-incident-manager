@@ -14,6 +14,7 @@ spec:
       labels:
         app: incident-agent
     spec:
+      serviceAccountName: incident-agent   # read-only identity (templates/rbac.yaml)
       containers:
         - name: agent
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -24,6 +25,19 @@ spec:
           env:
             - name: DATABASE_URL
               value: {{ .Values.databaseUrl | quote }}
+            - name: PROMETHEUS_URL
+              value: {{ .Values.observability.prometheusUrl | quote }}
+            - name: LOKI_URL
+              value: {{ .Values.observability.lokiUrl | quote }}
+            - name: TEMPO_URL
+              value: {{ .Values.observability.tempoUrl | quote }}
+            - name: WATCHED_APPS
+              value: {{ .Values.watchedApps | quote }}
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.anthropicSecret }}
+                  key: api-key
           readinessProbe:
             httpGet:
               path: /healthz

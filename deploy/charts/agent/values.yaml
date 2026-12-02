@@ -1,6 +1,6 @@
 image:
   repository: incident-lab/agent
-  tag: "0.2.0"
+  tag: "0.3.0"
 
 replicas: 1   # state now lives in Postgres, so this could be scaled up later
 databaseUrl: postgresql://postgres@incident-db:5432/incidents
@@ -8,9 +8,18 @@ databaseUrl: postgresql://postgres@incident-db:5432/incidents
 resources:
   requests:
     cpu: 50m
-    memory: 64Mi
+    memory: 128Mi
   limits:
-    memory: 256Mi
+    memory: 512Mi
 db:
   image: postgres:16-alpine
   storage: 1Gi
+
+# What the agent investigates, and where its read-only tools find the data
+watchedNamespace: shop
+watchedApps: shop
+anthropicSecret: anthropic-api-key   # created by hand with kubectl; never stored in Git
+observability:
+  prometheusUrl: http://monitoring-kube-prometheus-prometheus.observability.svc.cluster.local:9090
+  lokiUrl: http://loki.observability.svc.cluster.local:3100
+  tempoUrl: http://tempo.observability.svc.cluster.local:3200

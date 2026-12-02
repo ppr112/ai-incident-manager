@@ -19,7 +19,7 @@ data:
       opened_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
       resolved_at  TIMESTAMPTZ
     );
-
+ 
     -- At most one OPEN incident per alert: the database itself enforces deduplication
     CREATE UNIQUE INDEX one_open_incident_per_alert
       ON incidents (fingerprint) WHERE status = 'open';
@@ -31,6 +31,17 @@ data:
       actor        TEXT NOT NULL,   -- who did it: alertmanager, agent, a person's name
       action       TEXT NOT NULL,   -- what: incident_opened, incident_resolved, ...
       details      JSONB NOT NULL DEFAULT '{}'
+    );
+    CREATE TABLE IF NOT EXISTS investigations (
+      id             BIGSERIAL PRIMARY KEY,
+      incident_id    BIGINT NOT NULL REFERENCES incidents(id),
+      status         TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed')),
+      started_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+      finished_at    TIMESTAMPTZ,
+      hypothesis     JSONB,
+      impact         JSONB,
+      recommendation JSONB,
+      evidence       JSONB
     );
 
     -- Append-only: refuse any UPDATE or DELETE on the audit log

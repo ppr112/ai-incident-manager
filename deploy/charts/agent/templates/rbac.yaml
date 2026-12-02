@@ -1,0 +1,58 @@
+# The agent's own identity in the cluster
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: incident-agent
+---
+# Read-only access to the shop: pods, events, deployments. Nothing else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: incident-agent-reader
+  namespace: {{ .Values.watchedNamespace }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: incident-agent-reader
+  namespace: {{ .Values.watchedNamespace }}
+subjects:
+  - kind: ServiceAccount
+    name: incident-agent
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: incident-agent-reader
+---
+# Read-only access to Argo CD Applications (for deploy history)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: incident-agent-deploy-history
+  namespace: argocd
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["applications"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: incident-agent-deploy-history
+  namespace: argocd
+subjects:
+  - kind: ServiceAccount
+    name: incident-agent
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: incident-agent-deploy-history
