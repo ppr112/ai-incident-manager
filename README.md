@@ -4,11 +4,13 @@ An AI assistant that investigates Kubernetes production incidents. When an alert
 gathers metrics, logs, traces and deploy history, names the likely root cause with evidence,
 and proposes a fix that **a human must approve** before anything runs.
 
-**Status:** Phases 1 and 2 complete. The platform (cluster, instrumented services, observability,
-GitOps) is in place, and outages are now detected without anyone watching: a Prometheus alert
-reaches the incident agent through Alertmanager, and the agent records the incident and every
-action on it in Postgres, with an append-only audit log. Everything runs locally on kind.
-Next: the agent investigates the incident with an LLM (Phase 3).
+**Status:** Phases 1–3 complete. When checkout starts failing, an alert opens an incident and the
+agent investigates it by itself: five read-only tools gather metrics, logs, traces, deploy history
+and Kubernetes state in parallel, Claude writes a root-cause hypothesis whose citations are checked
+against the evidence, Python computes the user impact, and the agent recommends one action from a
+fixed allowlist, validated in code. Results and every step are stored in Postgres with an
+append-only audit log. A human still applies the fix by hand. Everything runs locally on kind.
+Next: the diagnosis in Slack with Approve / Reject, and an executor that applies the fix (Phase 4).
 
 ---
 
@@ -44,13 +46,27 @@ scale, open a ticket), run only after approval in Slack, go through Git, and are
                                                 │ fires
                                                 ▼
                                          Alertmanager ── webhook ──► agent namespace
-                                                                    ┌──────────────────────────┐
-                                                                    │ incident-agent (FastAPI) │
-                                                                    │   └─► incident-db        │
-                                                                    │       incidents          │
-                                                                    │       audit_log (append- │
-                                                                    │       only)              │
-                                                                    └──────────────────────────┘
+                                                                    ┌──────────────────────────────┐
+                                                                    │ incident-agent (FastAPI)     │
+                                                                    │  opens incident, then runs   │
+                                                                    │  the investigation graph ↓   │
+                                                                    │   └─► incident-db            │
+                                                                    │       incidents              │
+                                                                    │       investigations         │
+                                                                    │       audit_log (append-only)│
+                                                                    └──────────────────────────────┘
+```
+
+**The investigation graph (LangGraph)**
+
+```mermaid
+graph TD;
+    start([start]) --> gather_metrics & gather_logs & gather_traces & gather_deploys & gather_k8s
+    gather_metrics & gather_logs & gather_traces & gather_deploys & gather_k8s --> assemble_evidence
+    assemble_evidence --> hypothesize_root_cause["hypothesize_root_cause (Claude)"]
+    assemble_evidence --> assess_impact["assess_impact (Python)"]
+    hypothesize_root_cause & assess_impact --> recommend_remediation["recommend_remediation (Claude + code checks)"]
+    recommend_remediation --> done([end])
 ```
 
 | Component | What it is |
@@ -71,7 +87,12 @@ scale, open a ticket), run only after approval in Slack, go through Git, and are
 | **Grafana** | One UI for all three, with Prometheus, Loki and Tempo data sources provisioned from values files |
 | **Alert rule** | `CheckoutHighErrorRate`: checkout's 5xx share above 5% for 2 minutes, as a `PrometheusRule` in Git. Labels `severity=critical`, `service=checkout`; the description carries the live error rate |
 | **Alertmanager routing** | Only `CheckoutHighErrorRate` goes to the agent's webhook (with `send_resolved`); everything else, such as Watchdog and kind's false clock alarms, goes nowhere. Grouped by alert and service, 30 s group wait, 5 min group interval |
-| **incident-agent** | FastAPI service in its own namespace, chart and Argo CD app, so reverting a shop change can never touch it. Receives Alertmanager webhooks, opens and resolves incidents, writes an audit row for every change in the same transaction. Endpoints: `/alerts`, `/incidents`, `/incidents/{id}/audit` |
+| **incident-agent** | FastAPI service in its own namespace, chart and Argo CD app, so reverting a shop change can never touch it. Receives Alertmanager webhooks, opens and resolves incidents, writes an audit row for every change in the same transaction, and starts an investigation in the background for each new incident. Endpoints: `/alerts`, `/incidents`, `/incidents/{id}/audit`, `/incidents/{id}/investigation`, `POST /incidents/{id}/investigate` (re-run) |
+| **Read-only tools** | `fetch_metrics` (RED per service, now and worst in the window), `fetch_logs` (top error patterns, normalized and counted), `fetch_traces` (deepest failing span in sampled 5xx checkout traces), `fetch_deploys` (Argo CD sync history plus the GitHub diff between consecutive deploys, chart files only), `describe_k8s` (unhealthy pods, recent restarts, warning events). Each returns a small summary, not raw data |
+| **Diagnosis** | Claude (`claude-opus-5-5`, high effort) returns structured JSON: root cause, faulty service, confidence, citations, what was ruled out. Every citation must appear verbatim in the evidence; unverifiable ones are dropped, and with fewer than two left the diagnosis becomes low confidence and asks for a human |
+| **Impact** | Plain Python: is it ongoing, checkout error rate now and at worst, failed checkouts per minute, estimated total, failing endpoints |
+| **Recommendation** | Claude picks one of `rollback_deployment`, `restart_pods`, `scale_replicas`, `open_ticket`, `none`. Code then checks the service exists, the commit is in the deploy history and replicas stay within 2–10, and sets risk and approval from a fixed policy table. No LLM call at all when nothing is ongoing or the diagnosis is low confidence |
+| **Agent identity** | ServiceAccount `incident-agent` with read-only Roles: pods, events and deployments in `shop`, Applications in `argocd`. It cannot delete anything or read Secrets. The API key comes from a Kubernetes Secret created by hand, never from Git |
 | **incident-db** | Postgres on a persistent volume. `incidents` has a partial unique index (one open incident per alert fingerprint), so the database enforces deduplication. `audit_log` rejects every `UPDATE` and `DELETE` through a trigger |
 | **Shop Health dashboard** | Six panels read top to bottom: checkout error rate (green/yellow/red at 1% and 5%), requests per second, 5xx rate by service with a 5% line, p95 latency with a 500 ms line, pod restarts, and 5xx log lines. Stored as JSON in Git and loaded by Grafana's dashboard sidecar from a labeled ConfigMap |
 
@@ -87,7 +108,14 @@ in kind, or on EKS.
 ai-incident-manager/
 ├── apps/                     # checkout, payment, inventory (FastAPI + OpenTelemetry), loadgen, agent
 │   ├── <service>/            #   main.py, requirements.txt, Dockerfile
-│   └── agent/sample_alert.json  # an Alertmanager webhook payload for testing
+│   └── agent/
+│       ├── main.py           #   webhook, incidents, background investigations
+│       ├── investigation.py  #   the LangGraph graph (python -m investigation runs it locally)
+│       ├── hypothesis.py     #   Claude root cause + citation check
+│       ├── impact.py         #   user impact, plain Python
+│       ├── recommend.py      #   allowlisted action, validated in code
+│       ├── tools/            #   metrics, logs, traces, deploys, k8s (all read-only)
+│       └── sample_alert.json #   an Alertmanager webhook payload for testing
 ├── deploy/
 │   ├── charts/shop/          # Helm chart: Deployments, Services, OTel ConfigMap, Postgres, loadgen
 │   │   └── values.yaml       #   the knobs: tags, replicas, env (e.g. payment DB_HOST)
@@ -119,7 +147,7 @@ kind create cluster --config infra/kind/kind-config.yaml
 ```bash
 for svc in checkout payment inventory loadgen; do docker build -t incident-lab/$svc:0.1.0 apps/$svc; done
 for svc in checkout payment inventory loadgen; do kind load docker-image incident-lab/$svc:0.1.0 --name incident-lab; done
-docker build -t incident-lab/agent:0.2.0 apps/agent && kind load docker-image incident-lab/agent:0.2.0 --name incident-lab
+docker build -t incident-lab/agent:0.3.1 apps/agent && kind load docker-image incident-lab/agent:0.3.1 --name incident-lab
 ```
 
 **3. Observability stack**
@@ -138,7 +166,14 @@ kubectl apply -f observability/dashboards/shop-health-configmap.yaml
 kubectl apply -f observability/alerts/shop-alerts.yaml
 ```
 
-**4. Argo CD, which then deploys the shop and the agent from Git**
+**4. The Anthropic API key, as a Secret (never in a file or in Git)**
+```bash
+read -s ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY      # paste the key; nothing is shown
+kubectl create namespace agent
+kubectl create secret generic anthropic-api-key -n agent --from-literal=api-key="$ANTHROPIC_API_KEY"
+```
+
+**5. Argo CD, which then deploys the shop and the agent from Git**
 ```bash
 helm upgrade --install argocd argo/argo-cd -n argocd --create-namespace -f infra/argocd/values.yaml --wait --timeout 10m
 kubectl apply -f deploy/argocd/shop-app.yaml -f deploy/argocd/agent-app.yaml
@@ -149,7 +184,7 @@ kubectl logs -n shop deploy/loadgen --tail=3     # e.g. loadgen: {200: 40, 409: 
 The Application points at this repo on GitHub. In a fork, change `repoURL` in
 `deploy/argocd/shop-app.yaml` first.
 
-**5. Look**
+**6. Look**
 ```bash
 kubectl port-forward -n observability svc/monitoring-grafana 3000:80
 kubectl port-forward -n argocd svc/argocd-server 8081:80
@@ -162,6 +197,13 @@ To dig deeper, use Grafana Explore:
 - **Tempo:** TraceQL `{ resource.service.name = "checkout" && name = "POST /checkout" }`
 - **Loki:** `{k8s_namespace_name="shop"} != "/healthz"`
 - **Prometheus:** the RED queries in [`observability/queries.md`](observability/queries.md)
+
+**Run an investigation from your laptop** (needs port-forwards for Prometheus 9090, Loki 3100 and
+Tempo 3200, and `ANTHROPIC_API_KEY` in the terminal):
+```bash
+pip install -r apps/agent/requirements.txt
+cd apps/agent && python -m investigation 15; cd ../..
+```
 
 **Change something:** edit `deploy/charts/shop/values.yaml`, run `helm lint deploy/charts/shop`,
 commit, push, then click **Refresh** on the shop app in Argo CD (otherwise it picks up the
@@ -280,6 +322,49 @@ opens an incident.
 
 ---
 
+## The agent investigates by itself (Phase 3)
+
+The same bad commit once more (`ac5f41a`, `DB_HOST: postgres` → `payment-db`). Nobody ran
+anything after pushing it:
+
+```
+10:31:53  INCIDENT OPENED #9: CheckoutHighErrorRate on checkout: 81.7% of checkout requests are failing
+10:31:53  investigating incident #9 (window 15 min)
+10:32:16  DIAGNOSIS #9: … (confidence low) -> recommend none            ← citation check too strict (fixed in 0.3.1)
+10:43:51  investigating incident #9 (window 22 min)                     ← re-run with POST /incidents/9/investigate
+10:44:12  DIAGNOSIS #9: Deploy ac5f41a … changed payment's DB_HOST from 'postgres' to 'payment-db' …
+          (confidence high) -> recommend rollback_deployment
+10:51:53  INCIDENT RESOLVED #9                                          ← after a human reverted ac5f41a
+```
+
+What the agent stored for incident #9:
+
+| Part | Content |
+|---|---|
+| Root cause | Deploy `ac5f41a` changed payment's `DB_HOST` to `payment-db`, which does not resolve; the database Service is `postgres`. Payment returns 503 on every `/charge`, so checkout returns 500 |
+| Citations (all verified in the evidence) | the commit message and diff line, the trace exception `[Errno -2] Name or service not known`, payment's error log line, the 503 and 500 access lines, the Postgres image |
+| Ruled out | inventory (0% errors), Postgres being down (1/1 ready; this is name resolution), rollout side effects, checkout as the origin (its 500s mirror payment's 503s, 667 each), the other commit in the same deploy (agent config only) |
+| Impact | ongoing, 77% of checkouts failing, about 232 failed checkouts per minute, about 3,250 so far |
+| Recommendation | `rollback_deployment`, service `payment`, revert `ac5f41a`, risk medium, approval required; validation found the service and the commit |
+| Cost | about 8 US cents (two Claude calls, roughly 8,000 input and 1,700 output tokens) |
+
+The audit trail shows who did what:
+
+```
+incident_opened (alertmanager) → investigation_started (agent) → diagnosis_recorded (agent, low)
+→ investigation_started (agent) → diagnosis_recorded (agent, high, rollback) → incident_resolved (alertmanager)
+```
+
+**Safety, in layers**
+- The agent's Kubernetes identity is read-only: `kubectl auth can-i delete pods -n shop` → `no`,
+  `get secrets` → `no`.
+- The model only returns JSON that matches a schema; nothing it writes is executed.
+- Citations are checked against the evidence; unverifiable claims are dropped.
+- Actions come from a fixed allowlist; risk and approval come from a policy table in code.
+- Log lines, commit messages and alert text are treated as data, never as instructions.
+
+---
+
 ## Things learned along the way
 
 **Kubernetes and config**
@@ -328,6 +413,24 @@ opens an incident.
   `alertmanagerSpec` made it lose its resource requests with no error. Folding in the editor and
   checking the live object (`kubectl get … -o jsonpath`) catch it.
 
+**Investigation and the LLM**
+- **Trim before the LLM.** The whole state of the shop fits in about 600–2,500 tokens of evidence;
+  raw logs and traces would be orders of magnitude more.
+- **Normalizing logs is half the work.** Status codes were first erased by the number filter, then
+  timestamped lines made every line unique; both hid the real pattern.
+- **In traces, 4xx on a client span is an error.** Checkout's calls that got 404 for unknown products
+  looked like failures until the search was limited to 5xx responses.
+- **A deploy is a range of commits.** One sync carried a config change hidden behind a later code
+  commit; comparing consecutive deployed revisions exposed it.
+- **`git revert HEAD` can revert your own fix.** Run twice, the second revert reapplied the bad
+  change. Always revert a specific commit ID.
+- **Give the model accurate inputs.** A test harness that used "now" as the incident start made the
+  model reason about an alert time that never existed.
+- **A safety check can be too strict.** One citation in JSON form (`"now": 1.0`) failed the check and
+  threw away a correct diagnosis; matching key/value forms and dropping only bad citations fixed it.
+- **Numbers from code, judgement from the model.** Impact is arithmetic; the model only chooses the
+  action, and code checks the choice against what exists.
+
 ---
 
 ## Roadmap
@@ -336,8 +439,8 @@ opens an incident.
 |---|---|---|
 | 1. Platform | kind, services, OpenTelemetry, Prometheus/Loki/Tempo/Grafana, load generator and dashboard, Helm chart and Argo CD | **Done** |
 | 2. Alert to agent | Alert rules, Alertmanager webhook, agent skeleton, Postgres incident and audit tables | **Done** |
-| 3. Investigation | LangGraph agent with read-only tools for metrics, logs, traces, deploys and Kubernetes state | Next |
-| 4. Slack and approval | Diagnosis in Slack, Approve/Reject, executor that rolls back through GitOps | Planned |
+| 3. Investigation | LangGraph agent with read-only tools for metrics, logs, traces, deploys and Kubernetes state | **Done** |
+| 4. Slack and approval | Diagnosis in Slack, Approve/Reject, executor that rolls back through GitOps | Next |
 | 5. Evaluation | 10 injected failure scenarios, scoring, offline evals in CI | Planned |
 | 6. AWS | Terraform for VPC, EKS, ECR, IRSA; CI/CD with Trivy and cosign | Planned |
 | 7. Publish | Architecture diagram, ADRs, results write-up, demo video | Planned |
@@ -347,5 +450,5 @@ incident) will be published here, including the misses and why they happened.
 
 ---
 
-*Local development only: the Grafana password, passwordless Postgres databases and plain-text
-in-cluster traffic are for a throwaway kind cluster, not a real environment.*
+*Local development only: the Grafana password, passwordless Postgres databases, a Secret created by
+hand and plain-text in-cluster traffic are for a throwaway kind cluster, not a real environment.*
