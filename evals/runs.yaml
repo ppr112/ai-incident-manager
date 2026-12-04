@@ -6,7 +6,15 @@
 #   bad_commit  for rollback scenarios: the short id of the commit you pushed to break it
 #   notes       anything odd you noticed
 
-runs: []
+runs:
+  - scenario: s01-payment-db-host
+    incident: 13
+    bad_commit: e20d1fb
+    notes: "One click; executor revert 2889377; resolved 10.5 min after the alert fired."
+  - scenario: s02-checkout-payment-url
+    incident: 14
+    bad_commit: dfc8f2e
+    notes: "Trap avoided: blamed checkout, not payment. Executor revert 77e0412."
 
 # Example:
 # runs:
