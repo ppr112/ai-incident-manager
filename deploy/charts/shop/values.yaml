@@ -20,7 +20,6 @@ services:
     env:
       INVENTORY_URL: http://inventory
       PAYMENT_URL: http://payment
-      DOWNSTREAM_TIMEOUT: "0.05"
   inventory:
     tag: "0.1.0"
     replicas: 2
