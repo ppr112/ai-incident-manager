@@ -174,6 +174,38 @@ def investigate(incident_id: int):  # NEW: runs in the background
             log.error("posting to Slack failed for incident #%s: %s", incident_id, e)
 
 
+def notify_resolved(incident_id: int):
+    """Reply "resolved" in the thread of every Slack message posted for this incident."""
+    if not slack_notify.enabled():
+        return
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT * FROM incidents WHERE id = %s", (incident_id,))
+        inc = cur.fetchone()
+        cur.execute(
+            """SELECT DISTINCT slack_channel, slack_ts FROM investigations
+               WHERE incident_id = %s AND slack_ts IS NOT NULL""",
+            (incident_id,),
+        )
+        threads = cur.fetchall()
+    if not inc or not threads:
+        return  # nothing was posted for this incident (e.g. Slack was down), so nothing to reply to
+
+    minutes = round((inc["resolved_at"] - inc["started_at"]).total_seconds() / 60)
+    text = (
+        f"✅ *Resolved* at {inc['resolved_at']:%H:%M} UTC: {inc['alertname']} on "
+        f"{inc['service']} is back below its threshold (incident #{incident_id} was open for "
+        f"about {minutes} min)."
+    )
+    for thread in threads:
+        try:
+            reply_ts = slack_notify.post_thread_reply(thread["slack_channel"], thread["slack_ts"], text)
+            with connect() as conn, conn.cursor() as cur:
+                audit(cur, incident_id, "agent", "slack_resolved_posted",
+                      {"channel": thread["slack_channel"], "thread_ts": thread["slack_ts"], "ts": reply_ts})
+        except Exception as e:  # noqa: BLE001 - a missed Slack reply must not break the webhook
+            log.error("posting resolved notice to Slack failed for incident #%s: %s", incident_id, e)
+
+
 @app.get("/healthz")
 def healthz():
     return {"status": "ok"}
@@ -182,6 +214,7 @@ def healthz():
 @app.post("/alerts")
 def receive_alerts(payload: AlertmanagerWebhook, background: BackgroundTasks):
     opened = []  # NEW: incidents to investigate
+    resolved = []  # incidents to announce as resolved in Slack
     with connect() as conn, conn.cursor() as cur:
         for alert in payload.alerts:
             name = alert.labels.get("alertname", "unknown")
@@ -252,11 +285,14 @@ def receive_alerts(payload: AlertmanagerWebhook, background: BackgroundTasks):
                     log.warning(
                         "INCIDENT RESOLVED #%s: %s on %s", row["id"], name, service
                     )
+                    resolved.append(row["id"])
 
     # NEW: start investigations only after the incident rows are committed (the "with" block ended)
     for incident_id in opened:
         background.add_task(investigate, incident_id)
-    return {"received": len(payload.alerts), "investigating": opened}
+    for incident_id in resolved:
+        background.add_task(notify_resolved, incident_id)
+    return {"received": len(payload.alerts), "investigating": opened, "resolved": resolved}
 
 
 @app.get("/incidents")

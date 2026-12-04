@@ -73,6 +73,17 @@ def diagnosis_blocks(incident: dict, investigation_id: int, hypothesis: dict,
     return blocks
 
 
+def post_thread_reply(channel: str, thread_ts: str, text: str) -> str:
+    """Reply under a diagnosis message, and show the reply in the channel too.
+
+    Replying in the thread keeps one incident's whole story in one place, and needs only
+    chat:write (editing the original would mean reading it back, an extra permission)."""
+    response = _client().chat_postMessage(
+        channel=channel, thread_ts=thread_ts, reply_broadcast=True, text=text
+    )
+    return response["ts"]
+
+
 def post_diagnosis(incident, investigation_id, hypothesis, impact, rec) -> str:
     """Post the message; return its ts (Slack's message ID) so it can be updated later."""
     response = _client().chat_postMessage(
