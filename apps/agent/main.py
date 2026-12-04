@@ -10,6 +10,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
+import slack_actions
 import slack_notify
 from investigation import graph  # NEW: the LangGraph investigation
 
@@ -35,6 +36,9 @@ CREATE TABLE IF NOT EXISTS investigations (
 );
 ALTER TABLE investigations ADD COLUMN IF NOT EXISTS slack_channel TEXT;
 ALTER TABLE investigations ADD COLUMN IF NOT EXISTS slack_ts TEXT;
+ALTER TABLE investigations ADD COLUMN IF NOT EXISTS decision TEXT;
+ALTER TABLE investigations ADD COLUMN IF NOT EXISTS decided_by TEXT;
+ALTER TABLE investigations ADD COLUMN IF NOT EXISTS decided_at TIMESTAMPTZ;
 """
 
 
@@ -47,6 +51,7 @@ async def lifespan(_app):  # NEW: runs once at startup
     with connect() as conn:
         conn.execute(MIGRATION)
     log.info("database migration applied")
+    slack_actions.start(connect, audit)  # listen for Approve / Reject clicks
     yield
 
 
