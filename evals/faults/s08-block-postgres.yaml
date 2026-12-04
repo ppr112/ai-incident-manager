@@ -1,0 +1,14 @@
+# Scenario s08: block every connection INTO the shop database.
+# Payment's db.connect times out after 2 s and returns 503, so checkout fails.
+# Applied by hand, not from Git: Argo CD does not track it, so it neither shows nor prunes it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: eval-s08-block-postgres
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app: postgres
+  policyTypes: ["Ingress"]
+  ingress: []          # no rule = nothing is allowed in

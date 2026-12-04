@@ -1,0 +1,31 @@
+# Scenario s09: checkout may still talk to DNS, payment and the OTel Collector, but not to inventory.
+# Its inventory call times out after 3 s and checkout returns 500.
+# Telemetry must stay allowed, otherwise checkout's metrics disappear and the alert never fires.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: eval-s09-block-inventory
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app: checkout
+  policyTypes: ["Egress"]
+  egress:
+    - to:                                   # DNS
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:                                   # payment
+        - podSelector:
+            matchLabels:
+              app: payment
+      ports:
+        - { protocol: TCP, port: 8000 }
+    - to:                                   # traces, metrics and logs
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability

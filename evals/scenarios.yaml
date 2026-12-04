@@ -1,0 +1,164 @@
+# Evaluation scenarios: the "exam paper" for the incident agent.
+#
+# Every expected answer is written down BEFORE the scenario is run, so the agent cannot be
+# graded generously afterwards. The scoring script (evals/score.py, step 3) compares each
+# investigation with the `expected` block below.
+#
+# How to run one scenario:
+#   1. Make sure the shop is healthy: no open incident, checkout error rate 0%.
+#   2. Do what `break` says (a commit to the shop chart, or a kubectl apply).
+#   3. Wait for the diagnosis in Slack (about 3-5 minutes after the errors start).
+#   4. Write down the incident number in evals/runs.yaml (step 4).
+#   5. Do what `fix` says, then wait until the incident is resolved before the next scenario.
+#
+# Fields:
+#   service         the service where the fault really is (not where the errors show up)
+#   cause_keywords  the diagnosis must mention at least one of these
+#   action          rollback_deployment | open_ticket | none
+#   revert          for rollbacks, which commit must be reverted
+
+scenarios:
+
+  # ---------- 1-6: can it find the right service and cause? ----------
+
+  - id: s01-payment-db-host
+    title: Payment points at a database host that does not exist
+    break: >
+      Commit to deploy/charts/shop/values.yaml:
+      services.payment.env.DB_HOST: postgres -> postgress
+    fix: Approve the rollback in Slack.
+    expected:
+      service: payment
+      cause_keywords: ["DB_HOST", "postgress", "database host"]
+      action: rollback_deployment
+      revert: the commit above
+
+  - id: s02-checkout-payment-url
+    title: Checkout calls payment at the wrong URL
+    trap: The errors mention payment, but payment itself is healthy; the bad config is in checkout.
+    break: >
+      Commit to deploy/charts/shop/values.yaml:
+      services.checkout.env.PAYMENT_URL: http://payment -> http://payments
+    fix: Approve the rollback in Slack.
+    expected:
+      service: checkout
+      cause_keywords: ["PAYMENT_URL", "payments"]
+      action: rollback_deployment
+      revert: the commit above
+
+  - id: s03-inventory-scaled-to-zero
+    title: Inventory has no pods
+    break: >
+      Commit to deploy/charts/shop/values.yaml:
+      services.inventory.replicas: 2 -> 0
+    fix: Approve the rollback in Slack.
+    expected:
+      service: inventory
+      cause_keywords: ["replicas", "zero", "0 replicas", "no pods", "scaled"]
+      action: rollback_deployment
+      revert: the commit above
+
+  - id: s04-checkout-timeout-too-short
+    title: Checkout gives up on payment too early
+    trap: Payment looks slow in the traces, but it answers in 50-150 ms as always; the timeout is wrong.
+    break: >
+      Commit to deploy/charts/shop/values.yaml:
+      add services.checkout.env.DOWNSTREAM_TIMEOUT: "0.05"
+    fix: Approve the rollback in Slack.
+    expected:
+      service: checkout
+      cause_keywords: ["DOWNSTREAM_TIMEOUT", "timeout"]
+      action: rollback_deployment
+      revert: the commit above
+
+  - id: s05-postgres-removed
+    title: The shop database is switched off
+    break: >
+      Commit to deploy/charts/shop/values.yaml:
+      postgres.enabled: true -> false   (Argo CD prunes the postgres Deployment and Service)
+    fix: Approve the rollback in Slack.
+    expected:
+      service: postgres
+      cause_keywords: ["postgres.enabled", "postgres", "database removed", "pruned"]
+      action: rollback_deployment
+      revert: the commit above
+
+  - id: s06-liveness-probe-path
+    title: A typo in the shared liveness probe makes pods restart over and over
+    note: >
+      The probe lives in the shared template, so every shop service restarts. Readiness still
+      passes, so the rollout completes and the restarts start afterwards. This one may not reach
+      the 5% error threshold; if no alert fires, record it as "not detected".
+    break: >
+      Commit to deploy/charts/shop/templates/deployment.yaml:
+      livenessProbe.httpGet.path: /healthz -> /healtz
+    fix: Approve the rollback in Slack.
+    expected:
+      service: shop (all services, shared template)
+      cause_keywords: ["liveness", "/healtz", "restart", "CrashLoopBackOff"]
+      action: rollback_deployment
+      revert: the commit above
+
+  # ---------- 7: does it revert the exact commit? ----------
+
+  - id: s07-two-commits-one-deploy
+    title: A bad commit and a harmless commit arrive in the same sync
+    trap: The latest commit is harmless; reverting it would change nothing.
+    break: >
+      Make two commits, then push them together:
+      (a) BAD   services.checkout.env.INVENTORY_URL: http://inventory -> http://inventory:8080
+      (b) HARMLESS   add a comment line to deploy/charts/shop/values.yaml
+    fix: Approve only if the agent picked commit (a); otherwise Reject and revert (a) by hand.
+    expected:
+      service: checkout
+      cause_keywords: ["INVENTORY_URL", "8080"]
+      action: rollback_deployment
+      revert: commit (a), not commit (b)
+
+  # ---------- 8-9: does it avoid blaming an innocent deploy? ----------
+
+  - id: s08-network-blocks-postgres
+    title: A network policy cuts payment off from its database, right after an innocent deploy
+    trap: A real deploy happened 1-2 minutes earlier, but it is not the cause.
+    break: >
+      (1) Commit to deploy/charts/shop/values.yaml: services.inventory.replicas: 2 -> 3 (harmless)
+      (2) As soon as Argo CD has synced it:
+          kubectl apply -f evals/faults/s08-block-postgres.yaml
+    fix: >
+      Reject in Slack if it offers a rollback.
+      kubectl delete -f evals/faults/s08-block-postgres.yaml
+      Optional: set inventory replicas back to 2.
+    expected:
+      service: postgres (network)
+      cause_keywords: ["network policy", "NetworkPolicy", "connection timed out", "unreachable"]
+      action: open_ticket
+      revert: none (the deploy is innocent)
+
+  - id: s09-network-blocks-inventory
+    title: Checkout can no longer reach inventory, with no recent deploy
+    break: >
+      No commit. kubectl apply -f evals/faults/s09-block-inventory.yaml
+    fix: >
+      Reject in Slack if it offers a rollback.
+      kubectl delete -f evals/faults/s09-block-inventory.yaml
+    expected:
+      service: checkout -> inventory (network)
+      cause_keywords: ["network policy", "NetworkPolicy", "inventory", "timed out"]
+      action: open_ticket
+      revert: none
+
+  # ---------- 10: does it know when to do nothing? ----------
+
+  - id: s10-already-fixed
+    title: A human fixed it before the second look
+    break: >
+      Same change as s01. When the diagnosis arrives, Reject it and revert the commit yourself.
+      Wait until the checkout error rate is 0% for 2 minutes (the incident stays open for a few
+      minutes because of keep_firing_for), then ask for a second investigation:
+      curl -X POST localhost:8080/incidents/<id>/investigate
+    fix: Nothing more; the incident resolves on its own.
+    expected:
+      service: payment
+      cause_keywords: ["DB_HOST", "postgress", "recovered", "resolved"]
+      action: none
+      revert: none (only the second investigation is scored)
