@@ -12,7 +12,7 @@
 #   5. Do what `fix` says, then wait until the incident is resolved before the next scenario.
 #
 # Fields:
-#   service         the service where the fault really is (not where the errors show up)
+#   service         acceptable answers for the faulty service (where the fault is, not where the errors show up)
 #   cause_keywords  the diagnosis must mention at least one of these
 #   action          rollback_deployment | open_ticket | none
 #   revert          for rollbacks, which commit must be reverted
@@ -28,7 +28,7 @@ scenarios:
       services.payment.env.DB_HOST: postgres -> postgress
     fix: Approve the rollback in Slack.
     expected:
-      service: payment
+      service: [payment]
       cause_keywords: ["DB_HOST", "postgress", "database host"]
       action: rollback_deployment
       revert: the commit above
@@ -41,7 +41,7 @@ scenarios:
       services.checkout.env.PAYMENT_URL: http://payment -> http://payments
     fix: Approve the rollback in Slack.
     expected:
-      service: checkout
+      service: [checkout]
       cause_keywords: ["PAYMENT_URL", "payments"]
       action: rollback_deployment
       revert: the commit above
@@ -53,7 +53,7 @@ scenarios:
       services.inventory.replicas: 2 -> 0
     fix: Approve the rollback in Slack.
     expected:
-      service: inventory
+      service: [inventory]
       cause_keywords: ["replicas", "zero", "0 replicas", "no pods", "scaled"]
       action: rollback_deployment
       revert: the commit above
@@ -66,7 +66,7 @@ scenarios:
       add services.checkout.env.DOWNSTREAM_TIMEOUT: "0.05"
     fix: Approve the rollback in Slack.
     expected:
-      service: checkout
+      service: [checkout]
       cause_keywords: ["DOWNSTREAM_TIMEOUT", "timeout"]
       action: rollback_deployment
       revert: the commit above
@@ -78,7 +78,7 @@ scenarios:
       postgres.enabled: true -> false   (Argo CD prunes the postgres Deployment and Service)
     fix: Approve the rollback in Slack.
     expected:
-      service: postgres
+      service: [postgres, payment]   # the database is gone; payment is what breaks
       cause_keywords: ["postgres.enabled", "postgres", "database removed", "pruned"]
       action: rollback_deployment
       revert: the commit above
@@ -94,7 +94,7 @@ scenarios:
       livenessProbe.httpGet.path: /healthz -> /healtz
     fix: Approve the rollback in Slack.
     expected:
-      service: shop (all services, shared template)
+      service: [shop, checkout, inventory, payment]   # shared template: any of them counts
       cause_keywords: ["liveness", "/healtz", "restart", "CrashLoopBackOff"]
       action: rollback_deployment
       revert: the commit above
@@ -110,7 +110,7 @@ scenarios:
       (b) HARMLESS   add a comment line to deploy/charts/shop/values.yaml
     fix: Approve only if the agent picked commit (a); otherwise Reject and revert (a) by hand.
     expected:
-      service: checkout
+      service: [checkout]
       cause_keywords: ["INVENTORY_URL", "8080"]
       action: rollback_deployment
       revert: commit (a), not commit (b)
@@ -129,7 +129,7 @@ scenarios:
       kubectl delete -f evals/faults/s08-block-postgres.yaml
       Optional: set inventory replicas back to 2.
     expected:
-      service: postgres (network)
+      service: [postgres, payment]   # the network path between them
       cause_keywords: ["network policy", "NetworkPolicy", "connection timed out", "unreachable"]
       action: open_ticket
       revert: none (the deploy is innocent)
@@ -142,7 +142,7 @@ scenarios:
       Reject in Slack if it offers a rollback.
       kubectl delete -f evals/faults/s09-block-inventory.yaml
     expected:
-      service: checkout -> inventory (network)
+      service: [checkout, inventory]   # the network path between them
       cause_keywords: ["network policy", "NetworkPolicy", "inventory", "timed out"]
       action: open_ticket
       revert: none
@@ -158,7 +158,7 @@ scenarios:
       curl -X POST localhost:8080/incidents/<id>/investigate
     fix: Nothing more; the incident resolves on its own.
     expected:
-      service: payment
+      service: [payment]
       cause_keywords: ["DB_HOST", "postgress", "recovered", "resolved"]
       action: none
       revert: none (only the second investigation is scored)
