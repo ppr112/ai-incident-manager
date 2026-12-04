@@ -16,6 +16,7 @@ spec:
             sum(rate(http_server_duration_milliseconds_count{service_name="checkout", http_target!="/healthz"}[1m]))
             > 0.05
           for: 2m
+          keep_firing_for: 5m    # a short dip below 5% stays the same incident (no flapping)
           labels:
             severity: critical
             service: checkout
