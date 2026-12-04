@@ -38,6 +38,18 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.anthropicSecret }}
                   key: api-key
+            - name: SLACK_CHANNEL_ID
+              value: {{ .Values.slack.channelId | quote }}
+            - name: SLACK_BOT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.slack.secret }}
+                  key: bot-token
+            - name: SLACK_APP_TOKEN          # used for Socket Mode (button clicks) in Step 3
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.slack.secret }}
+                  key: app-token
           readinessProbe:
             httpGet:
               path: /healthz

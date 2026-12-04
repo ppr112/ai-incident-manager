@@ -1,6 +1,6 @@
 image:
   repository: incident-lab/agent
-  tag: "0.3.1"
+  tag: "0.4.0"
 
 replicas: 1   # state now lives in Postgres, so this could be scaled up later
 databaseUrl: postgresql://postgres@incident-db:5432/incidents
@@ -23,3 +23,8 @@ observability:
   prometheusUrl: http://monitoring-kube-prometheus-prometheus.observability.svc.cluster.local:9090
   lokiUrl: http://loki.observability.svc.cluster.local:3100
   tempoUrl: http://tempo.observability.svc.cluster.local:3200
+
+# Where diagnoses are posted; tokens live in a Secret created by hand, never in Git
+slack:
+  channelId: C0CNK6S39PD
+  secret: slack-tokens

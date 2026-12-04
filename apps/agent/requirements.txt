@@ -5,3 +5,4 @@ httpx
 kubernetes
 langgraph
 anthropic
+slack_bolt

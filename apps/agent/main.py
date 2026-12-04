@@ -10,6 +10,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
+import slack_notify
 from investigation import graph  # NEW: the LangGraph investigation
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -32,6 +33,8 @@ CREATE TABLE IF NOT EXISTS investigations (
   recommendation JSONB,
   evidence       JSONB
 );
+ALTER TABLE investigations ADD COLUMN IF NOT EXISTS slack_channel TEXT;
+ALTER TABLE investigations ADD COLUMN IF NOT EXISTS slack_ts TEXT;
 """
 
 
@@ -148,6 +151,22 @@ def investigate(incident_id: int):  # NEW: runs in the background
         hypothesis.get("confidence"),
         recommendation.get("action"),
     )
+
+    # Post to Slack second: the diagnosis is already saved, so a Slack outage loses nothing
+    if slack_notify.enabled():
+        try:
+            ts = slack_notify.post_diagnosis(
+                incident, investigation_id, hypothesis, final.get("impact") or {}, recommendation
+            )
+            with connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE investigations SET slack_channel = %s, slack_ts = %s WHERE id = %s",
+                    (slack_notify.CHANNEL, ts, investigation_id),
+                )
+                audit(cur, incident_id, "agent", "slack_posted",
+                      {"investigation_id": investigation_id, "channel": slack_notify.CHANNEL, "ts": ts})
+        except Exception as e:  # noqa: BLE001
+            log.error("posting to Slack failed for incident #%s: %s", incident_id, e)
 
 
 @app.get("/healthz")
