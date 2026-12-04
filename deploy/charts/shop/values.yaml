@@ -19,7 +19,7 @@ services:
     replicas: 2
     env:
       INVENTORY_URL: http://inventory
-      PAYMENT_URL: http://payment
+      PAYMENT_URL: http://payments
   inventory:
     tag: "0.1.0"
     replicas: 2
