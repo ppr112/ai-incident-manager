@@ -38,6 +38,8 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.anthropicSecret }}
                   key: api-key
+            - name: EXECUTOR_URL
+              value: {{ .Values.executorUrl | quote }}
             - name: SLACK_CHANNEL_ID
               value: {{ .Values.slack.channelId | quote }}
             - name: SLACK_BOT_TOKEN

@@ -1,6 +1,6 @@
 image:
   repository: incident-lab/agent
-  tag: "0.5.1"
+  tag: "0.6.0"
 
 replicas: 1   # state now lives in Postgres, so this could be scaled up later
 databaseUrl: postgresql://postgres@incident-db:5432/incidents
@@ -28,3 +28,16 @@ observability:
 slack:
   channelId: C0CNK6S39PD
   secret: slack-tokens
+
+# The executor: the only component that changes anything (see templates/executor.yaml)
+executorUrl: http://incident-executor
+executor:
+  enabled: true                       # kill switch: false = refuse every action; the agent keeps diagnosing
+  image:
+    repository: incident-lab/executor
+    tag: "0.1.0"
+  repoUrl: https://github.com/ppr112/ai-incident-manager.git
+  branch: main
+  allowedPath: deploy/charts/shop/    # a revert may only touch the shop's chart
+  argocdApp: shop
+  githubSecret: github-executor       # created by hand with kubectl; never stored in Git

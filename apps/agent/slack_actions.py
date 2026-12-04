@@ -1,6 +1,7 @@
 """Slack button clicks over Socket Mode: record who approved or rejected, then update the message."""
 import logging
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 
 from slack_bolt import App
@@ -23,8 +24,9 @@ MESSAGE = {
 }
 
 
-def start(connect, audit):
-    """Connect to Slack in background threads. `connect` and `audit` are main.py's helpers."""
+def start(connect, audit, on_approved=None):
+    """Connect to Slack in background threads. `connect` and `audit` are main.py's helpers;
+    `on_approved(investigation_id, channel, thread_ts)` runs after a valid Approve."""
     if not (os.getenv("SLACK_BOT_TOKEN") and os.getenv("SLACK_APP_TOKEN")):
         log.info("Slack Socket Mode disabled (no tokens)")
         return
@@ -76,6 +78,10 @@ def start(connect, audit):
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": text}})
         client.chat_update(channel=channel, ts=ts, blocks=blocks, text=text)
         log.warning("INCIDENT #%s: %s by %s", inv["incident_id"], decision.upper(), user_name)
+
+        if decision == "approved" and on_approved:
+            # Run in its own thread: the executor takes seconds, and Slack's handler must return
+            threading.Thread(target=on_approved, args=(investigation_id, channel, ts), daemon=True).start()
 
     @app.action("approve")
     def on_approve(ack, body, client):

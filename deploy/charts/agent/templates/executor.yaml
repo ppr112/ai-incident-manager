@@ -1,0 +1,104 @@
+# The executor: a second identity, separate from the read-only agent.
+# It alone holds the GitHub write token, and in Kubernetes it may only refresh Argo CD Applications.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: incident-executor
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: incident-executor-sync
+  namespace: argocd
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["applications"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: incident-executor-sync
+  namespace: argocd
+subjects:
+  - kind: ServiceAccount
+    name: incident-executor
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: incident-executor-sync
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: incident-executor
+  labels:
+    app: incident-executor
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: incident-executor
+  template:
+    metadata:
+      labels:
+        app: incident-executor
+    spec:
+      serviceAccountName: incident-executor
+      containers:
+        - name: executor
+          image: "{{ .Values.executor.image.repository }}:{{ .Values.executor.image.tag }}"
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: EXECUTOR_ENABLED          # the kill switch
+              value: {{ .Values.executor.enabled | quote }}
+            - name: DATABASE_URL
+              value: {{ .Values.databaseUrl | quote }}
+            - name: REPO_URL
+              value: {{ .Values.executor.repoUrl | quote }}
+            - name: GIT_BRANCH
+              value: {{ .Values.executor.branch | quote }}
+            - name: ALLOWED_PATH
+              value: {{ .Values.executor.allowedPath | quote }}
+            - name: ARGOCD_NAMESPACE
+              value: argocd
+            - name: ARGOCD_APP
+              value: {{ .Values.executor.argocdApp | quote }}
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.executor.githubSecret }}
+                  key: token
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: incident-executor
+spec:
+  selector:
+    app: incident-executor
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

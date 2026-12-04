@@ -4,6 +4,7 @@ import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
+import httpx
 import psycopg
 from fastapi import BackgroundTasks, FastAPI
 from psycopg.rows import dict_row
@@ -20,6 +21,7 @@ log = logging.getLogger("agent")
 DATABASE_URL = os.getenv(
     "DATABASE_URL", "postgresql://postgres@localhost:5432/incidents"
 )
+EXECUTOR_URL = os.getenv("EXECUTOR_URL", "http://incident-executor")
 
 # NEW: idempotent migration - safe to run on every start
 MIGRATION = """
@@ -39,6 +41,10 @@ ALTER TABLE investigations ADD COLUMN IF NOT EXISTS slack_ts TEXT;
 ALTER TABLE investigations ADD COLUMN IF NOT EXISTS decision TEXT;
 ALTER TABLE investigations ADD COLUMN IF NOT EXISTS decided_by TEXT;
 ALTER TABLE investigations ADD COLUMN IF NOT EXISTS decided_at TIMESTAMPTZ;
+ALTER TABLE investigations ADD COLUMN IF NOT EXISTS execution_status TEXT;
+ALTER TABLE investigations ADD COLUMN IF NOT EXISTS execution_started_at TIMESTAMPTZ;
+ALTER TABLE investigations ADD COLUMN IF NOT EXISTS execution_finished_at TIMESTAMPTZ;
+ALTER TABLE investigations ADD COLUMN IF NOT EXISTS execution_result JSONB;
 """
 
 
@@ -51,7 +57,7 @@ async def lifespan(_app):  # NEW: runs once at startup
     with connect() as conn:
         conn.execute(MIGRATION)
     log.info("database migration applied")
-    slack_actions.start(connect, audit)  # listen for Approve / Reject clicks
+    slack_actions.start(connect, audit, execute_approved)  # Approve / Reject clicks
     yield
 
 
@@ -174,6 +180,35 @@ def investigate(incident_id: int):  # NEW: runs in the background
             log.error("posting to Slack failed for incident #%s: %s", incident_id, e)
 
 
+def execute_approved(investigation_id: int, channel: str, thread_ts: str):
+    """After an Approve click: ask the executor to act, then report the outcome in the thread.
+
+    The agent never changes anything itself; the executor re-checks the approval and does the work."""
+    try:
+        with httpx.Client(timeout=180) as http:
+            response = http.post(f"{EXECUTOR_URL}/execute", json={"investigation_id": investigation_id})
+            result = response.json()
+    except Exception as e:  # noqa: BLE001
+        result = {"status": "failed", "error": f"could not reach the executor: {type(e).__name__}"}
+
+    if result.get("status") == "succeeded":
+        text = (
+            f"⚙️ *Executed*: reverted `{result.get('reverted')}` with new commit "
+            f"`{result.get('new_commit')}` on main. Argo CD sync {result.get('argocd_refresh')}. "
+            "Recovery is confirmed here when the alert resolves."
+        )
+    elif result.get("status") == "refused":
+        text = f"🛑 *Not executed*: {result.get('reason')}."
+    else:
+        text = (f"⚠️ *Execution failed*: {result.get('error', 'unknown error')}. "
+                "Check the audit log before retrying.")
+    log.warning("EXECUTION for investigation %s: %s", investigation_id, result.get("status"))
+    try:
+        slack_notify.post_thread_reply(channel, thread_ts, text)
+    except Exception as e:  # noqa: BLE001
+        log.error("posting execution result to Slack failed: %s", e)
+
+
 def notify_resolved(incident_id: int):
     """Reply "resolved" in the thread of every Slack message posted for this incident."""
     if not slack_notify.enabled():
@@ -182,8 +217,9 @@ def notify_resolved(incident_id: int):
         cur.execute("SELECT * FROM incidents WHERE id = %s", (incident_id,))
         inc = cur.fetchone()
         cur.execute(
-            """SELECT DISTINCT slack_channel, slack_ts FROM investigations
-               WHERE incident_id = %s AND slack_ts IS NOT NULL""",
+            """SELECT slack_channel, slack_ts, max(id) AS latest FROM investigations
+               WHERE incident_id = %s AND slack_ts IS NOT NULL
+               GROUP BY slack_channel, slack_ts ORDER BY latest DESC""",
             (incident_id,),
         )
         threads = cur.fetchall()
@@ -196,9 +232,12 @@ def notify_resolved(incident_id: int):
         f"{inc['service']} is back below its threshold (incident #{incident_id} was open for "
         f"about {minutes} min)."
     )
-    for thread in threads:
+    for i, thread in enumerate(threads):
         try:
-            reply_ts = slack_notify.post_thread_reply(thread["slack_channel"], thread["slack_ts"], text)
+            # Show it in the channel once (under the latest diagnosis); older threads get a quiet reply
+            reply_ts = slack_notify.post_thread_reply(
+                thread["slack_channel"], thread["slack_ts"], text, broadcast=(i == 0)
+            )
             with connect() as conn, conn.cursor() as cur:
                 audit(cur, incident_id, "agent", "slack_resolved_posted",
                       {"channel": thread["slack_channel"], "thread_ts": thread["slack_ts"], "ts": reply_ts})

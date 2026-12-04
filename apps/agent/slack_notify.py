@@ -73,13 +73,13 @@ def diagnosis_blocks(incident: dict, investigation_id: int, hypothesis: dict,
     return blocks
 
 
-def post_thread_reply(channel: str, thread_ts: str, text: str) -> str:
-    """Reply under a diagnosis message, and show the reply in the channel too.
+def post_thread_reply(channel: str, thread_ts: str, text: str, broadcast: bool = True) -> str:
+    """Reply under a diagnosis message; with broadcast, show the reply in the channel too.
 
     Replying in the thread keeps one incident's whole story in one place, and needs only
     chat:write (editing the original would mean reading it back, an extra permission)."""
     response = _client().chat_postMessage(
-        channel=channel, thread_ts=thread_ts, reply_broadcast=True, text=text
+        channel=channel, thread_ts=thread_ts, reply_broadcast=broadcast, text=text
     )
     return response["ts"]
 
