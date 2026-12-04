@@ -4,6 +4,7 @@
 #   scenario    an id from evals/scenarios.yaml
 #   incident    the incident number from Slack (null = no alert fired: "not detected")
 #   bad_commit  for rollback scenarios: the short id of the commit you pushed to break it
+#   investigation  optional: "last" to score the latest investigation instead of the first (s10)
 #   notes       anything odd you noticed
 
 runs:
@@ -15,6 +16,14 @@ runs:
     incident: 14
     bad_commit: dfc8f2e
     notes: "Trap avoided: blamed checkout, not payment. Executor revert 77e0412."
+  - scenario: s03-inventory-scaled-to-zero
+    incident: 15
+    bad_commit: c447973
+    notes: "Executor revert 9c4e899; resolved 11 min after the alert fired."
+  - scenario: s04-checkout-timeout-too-short
+    incident: 16
+    bad_commit: 48e5fd4
+    notes: "Diagnosis right, but every 'now' metric was empty (1m window too tight for ingest lag); impact read no data as 0%, said not ongoing, offered no fix. Fixed in agent 0.6.1."
 
 # Example:
 # runs:

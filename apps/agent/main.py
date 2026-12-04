@@ -361,6 +361,19 @@ def incident_investigation(incident_id: int):
         return cur.fetchone() or {"status": "none"}
 
 
+@app.get("/incidents/{incident_id}/investigations")
+def incident_investigations(incident_id: int):
+    """Every investigation of an incident, oldest first (the evaluation scores the first one)."""
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT id, status, started_at, finished_at, hypothesis, impact, recommendation,
+                      decision, execution_status
+                 FROM investigations WHERE incident_id = %s ORDER BY id""",
+            (incident_id,),
+        )
+        return cur.fetchall()
+
+
 @app.post("/incidents/{incident_id}/investigate")
 def reinvestigate(incident_id: int, background: BackgroundTasks):
     """Run a fresh investigation for an existing incident (e.g. after improving the agent)."""

@@ -11,21 +11,25 @@ def assess_impact(evidence: dict, threshold: float = 0.05) -> dict:
     metrics = evidence.get("metrics") or {}
 
     def metric(service, name, key="now"):
-        return (((metrics.get(service) or {}).get(name) or {}).get(key)) or 0.0
+        """The value, or None when Prometheus had no data. Never turn "no data" into 0."""
+        return ((metrics.get(service) or {}).get(name) or {}).get(key)
+
+    def worst(service, name):
+        series = (metrics.get(service) or {}).get(name) or {}
+        key = next((k for k in series if k.startswith("max_")), None)
+        return series.get(key) if key else None
 
     error_now = metric(USER_FACING, "error_rate")
     rps_now = metric(USER_FACING, "requests_per_sec")
-    worst_key = next(
-        (
-            k
-            for k in (metrics.get(USER_FACING, {}).get("error_rate") or {})
-            if k.startswith("max_")
-        ),
-        None,
-    )
-    error_worst = (
-        metric(USER_FACING, "error_rate", worst_key) if worst_key else error_now
-    )
+    error_worst = worst(USER_FACING, "error_rate")
+    rps = rps_now if rps_now is not None else worst(USER_FACING, "requests_per_sec")
+
+    if error_now is not None:
+        ongoing, basis = error_now > threshold, "metrics"
+    else:
+        # No fresh error rate. The investigation only starts while the alert is firing, so the
+        # safe assumption is that users are still affected; a human sees "metrics delayed".
+        ongoing, basis = True, "alert firing, metrics delayed"
 
     minutes = None
     started = (evidence.get("incident") or {}).get("started_at")
@@ -43,16 +47,19 @@ def assess_impact(evidence: dict, threshold: float = 0.05) -> dict:
 
     return {
         "user_facing_service": USER_FACING,
-        "ongoing": error_now > threshold,
-        "checkout_error_rate_now": round(error_now, 4),
-        "checkout_error_rate_worst": round(error_worst, 4),
-        "failing_checkouts_per_minute": round(error_now * rps_now * 60, 1),
+        "ongoing": ongoing,
+        "ongoing_basis": basis,
+        "checkout_error_rate_now": round(error_now, 4) if error_now is not None else None,
+        "checkout_error_rate_worst": round(error_worst, 4) if error_worst is not None else None,
+        "failing_checkouts_per_minute": round(error_now * rps_now * 60, 1)
+        if error_now is not None and rps_now is not None
+        else None,
         "minutes_since_incident_start": minutes,
-        "estimated_failed_checkouts": round(error_worst * rps_now * 60 * minutes)
-        if minutes
+        "estimated_failed_checkouts": round(error_worst * rps * 60 * minutes)
+        if minutes and error_worst is not None and rps is not None
         else None,
         "failing_services": sorted(
-            s for s in metrics if metric(s, "error_rate") > threshold
+            s for s in metrics if (metric(s, "error_rate") or 0) > threshold
         ),
         "failing_endpoints": endpoints,
     }

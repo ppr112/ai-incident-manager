@@ -54,7 +54,13 @@ def score_run(run: dict, scenario: dict, incidents: dict) -> dict:
     if not run.get("incident"):
         return {**row, "result": "not detected"}
 
-    inv = get(f"/incidents/{run['incident']}/investigation")
+    # Score the agent's FIRST answer, so a re-run after a fix can't improve an old score.
+    # A run can ask for another one, e.g. `investigation: last` for s10 (the second look).
+    investigations = get(f"/incidents/{run['incident']}/investigations")
+    if not investigations:
+        return {**row, "result": "no investigation"}
+    inv = investigations[-1] if run.get("investigation") == "last" else investigations[0]
+    row["investigation"] = inv["id"]
     if inv.get("status") != "completed":
         return {**row, "result": f"investigation {inv.get('status')}"}
 

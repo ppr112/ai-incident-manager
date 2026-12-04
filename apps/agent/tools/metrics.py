@@ -10,12 +10,14 @@ PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "http://localhost:9090")
 
 # Your queries from observability/queries.md (healthz excluded, per service)
 QUERIES = {
+    # "Now" uses a 2-minute window: samples arrive every 15 s but reach Prometheus late (app ->
+    # OTel Collector -> remote write), and a 1-minute window was sometimes empty during an outage.
     "error_rate": (
-        '(sum by (service_name) (rate(http_server_duration_milliseconds_count{http_target!="/healthz", http_status_code=~"5.."}[1m]))'
-        ' or sum by (service_name) (rate(http_server_duration_milliseconds_count{http_target!="/healthz"}[1m])) * 0)'
-        ' / sum by (service_name) (rate(http_server_duration_milliseconds_count{http_target!="/healthz"}[1m]))'
+        '(sum by (service_name) (rate(http_server_duration_milliseconds_count{http_target!="/healthz", http_status_code=~"5.."}[2m]))'
+        ' or sum by (service_name) (rate(http_server_duration_milliseconds_count{http_target!="/healthz"}[2m])) * 0)'
+        ' / sum by (service_name) (rate(http_server_duration_milliseconds_count{http_target!="/healthz"}[2m]))'
     ),
-    "requests_per_sec": 'sum by (service_name) (rate(http_server_duration_milliseconds_count{http_target!="/healthz"}[1m]))',
+    "requests_per_sec": 'sum by (service_name) (rate(http_server_duration_milliseconds_count{http_target!="/healthz"}[2m]))',
     "p95_latency_ms": 'histogram_quantile(0.95, sum by (le, service_name) (rate(http_server_duration_milliseconds_bucket{http_target!="/healthz"}[5m])))',
 }
 

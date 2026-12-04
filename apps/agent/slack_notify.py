@@ -38,10 +38,15 @@ def diagnosis_blocks(incident: dict, investigation_id: int, hypothesis: dict,
         f"• _{c['source']}_: `{_clip(c['quote'], 150)}`"
         for c in hypothesis.get("citations", [])[:4]
     )
+    error_now = impact.get("checkout_error_rate_now")
+    failing = impact.get("failing_checkouts_per_minute")
+    ongoing = "yes" if impact.get("ongoing") else "no"
+    if impact.get("ongoing_basis", "metrics") != "metrics":
+        ongoing += f" ({impact['ongoing_basis']})"
     impact_line = (
-        f"*Ongoing:* {'yes' if impact.get('ongoing') else 'no'} · "
-        f"*Checkout errors:* {impact.get('checkout_error_rate_now', 0):.0%} now · "
-        f"*Failing checkouts:* ~{impact.get('failing_checkouts_per_minute', 0)}/min"
+        f"*Ongoing:* {ongoing} · "
+        f"*Checkout errors:* {'unknown' if error_now is None else f'{error_now:.0%}'} now · "
+        f"*Failing checkouts:* {'unknown' if failing is None else f'~{failing}/min'}"
     )
     blocks = [
         {"type": "header", "text": {"type": "plain_text", "text": _clip(
