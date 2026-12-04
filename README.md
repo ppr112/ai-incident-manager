@@ -4,13 +4,13 @@ An AI assistant that investigates Kubernetes production incidents. When an alert
 gathers metrics, logs, traces and deploy history, names the likely root cause with evidence,
 and proposes a fix that **a human must approve** before anything runs.
 
-**Status:** Phases 1–3 complete. When checkout starts failing, an alert opens an incident and the
-agent investigates it by itself: five read-only tools gather metrics, logs, traces, deploy history
-and Kubernetes state in parallel, Claude writes a root-cause hypothesis whose citations are checked
-against the evidence, Python computes the user impact, and the agent recommends one action from a
-fixed allowlist, validated in code. Results and every step are stored in Postgres with an
-append-only audit log. A human still applies the fix by hand. Everything runs locally on kind.
-Next: the diagnosis in Slack with Approve / Reject, and an executor that applies the fix (Phase 4).
+**Status:** Phases 1–4 complete: the design's headline demo works end to end. A bad config commit
+breaks payment; an alert opens an incident; the agent investigates with five read-only tools and
+Claude, then posts the root cause, impact and a recommended fix to Slack with Approve / Reject. One
+click on Approve, and a separate executor with its own permissions reverts the exact commit through
+Git, Argo CD deploys it, and the incident resolves. Every step, including who approved, is in an
+append-only audit log. Everything runs locally on kind. Next: measuring accuracy on injected
+failures (Phase 5).
 
 ---
 
@@ -54,7 +54,12 @@ scale, open a ticket), run only after approval in Slack, go through Git, and are
                                                                     │       incidents              │
                                                                     │       investigations         │
                                                                     │       audit_log (append-only)│
-                                                                    └──────────────────────────────┘
+                                                                    └──────────────┬───────────────┘
+                     Slack #incidents ◄──── diagnosis + [Approve] [Reject] ────────┘ (Socket Mode)
+                            │ Approve
+                            ▼
+                     incident-executor (own identity, GitHub token) ── git revert <commit> ──► GitHub
+                            └── refresh Argo CD ──► shop fixed ──► alert resolves ──► "✅ Resolved" in the thread
 ```
 
 **The investigation graph (LangGraph)**
@@ -93,6 +98,9 @@ graph TD;
 | **Impact** | Plain Python: is it ongoing, checkout error rate now and at worst, failed checkouts per minute, estimated total, failing endpoints |
 | **Recommendation** | Claude picks one of `rollback_deployment`, `restart_pods`, `scale_replicas`, `open_ticket`, `none`. Code then checks the service exists, the commit is in the deploy history and replicas stay within 2–10, and sets risk and approval from a fixed policy table. No LLM call at all when nothing is ongoing or the diagnosis is low confidence |
 | **Agent identity** | ServiceAccount `incident-agent` with read-only Roles: pods, events and deployments in `shop`, Applications in `argocd`. It cannot delete anything or read Secrets. The API key comes from a Kubernetes Secret created by hand, never from Git |
+| **Slack** | App "Incident Agent" with one permission (`chat:write`) and Socket Mode, so button clicks reach the cluster without a public URL. Each incident gets one message: root cause, impact, evidence, recommended action, and Approve / Reject when the policy requires approval (Approve asks "Run this action?" first). Execution results and "Resolved" are replies in the same thread |
+| **Approval** | First click wins (enforced by the database), approvals expire after 30 minutes, an optional approver list, and the approver's Slack identity goes into the audit log |
+| **incident-executor** | The only component that changes anything, with its own ServiceAccount: it may only `get`/`patch` Argo CD Applications, and it alone holds a fine-grained GitHub token for this repo. It re-checks every approval in the database, runs only `rollback_deployment` (other actions are refused for now), refuses commits that touch anything outside `deploy/charts/shop/`, pushes a `git revert` signed off with the approver and incident, asks Argo CD to sync, and records the result. A kill switch (`executor.enabled: false`) stops all execution while diagnosis continues |
 | **incident-db** | Postgres on a persistent volume. `incidents` has a partial unique index (one open incident per alert fingerprint), so the database enforces deduplication. `audit_log` rejects every `UPDATE` and `DELETE` through a trigger |
 | **Shop Health dashboard** | Six panels read top to bottom: checkout error rate (green/yellow/red at 1% and 5%), requests per second, 5xx rate by service with a 5% line, p95 latency with a 500 ms line, pod restarts, and 5xx log lines. Stored as JSON in Git and loaded by Grafana's dashboard sidecar from a labeled ConfigMap |
 
@@ -108,18 +116,21 @@ in kind, or on EKS.
 ai-incident-manager/
 ├── apps/                     # checkout, payment, inventory (FastAPI + OpenTelemetry), loadgen, agent
 │   ├── <service>/            #   main.py, requirements.txt, Dockerfile
-│   └── agent/
-│       ├── main.py           #   webhook, incidents, background investigations
-│       ├── investigation.py  #   the LangGraph graph (python -m investigation runs it locally)
-│       ├── hypothesis.py     #   Claude root cause + citation check
-│       ├── impact.py         #   user impact, plain Python
-│       ├── recommend.py      #   allowlisted action, validated in code
-│       ├── tools/            #   metrics, logs, traces, deploys, k8s (all read-only)
-│       └── sample_alert.json #   an Alertmanager webhook payload for testing
+│   ├── agent/
+│   │   ├── main.py           #   webhook, incidents, background investigations
+│   │   ├── investigation.py  #   the LangGraph graph (python -m investigation runs it locally)
+│   │   ├── hypothesis.py     #   Claude root cause + citation check
+│   │   ├── impact.py         #   user impact, plain Python
+│   │   ├── recommend.py      #   allowlisted action, validated in code
+│   │   ├── slack_notify.py   #   diagnosis message, thread replies
+│   │   ├── slack_actions.py  #   Approve / Reject over Socket Mode
+│   │   ├── tools/            #   metrics, logs, traces, deploys, k8s (all read-only)
+│   │   └── sample_alert.json #   an Alertmanager webhook payload for testing
+│   └── executor/             #   the only writer: re-checks approval, git revert, Argo CD refresh
 ├── deploy/
 │   ├── charts/shop/          # Helm chart: Deployments, Services, OTel ConfigMap, Postgres, loadgen
 │   │   └── values.yaml       #   the knobs: tags, replicas, env (e.g. payment DB_HOST)
-│   ├── charts/agent/         # Helm chart: incident-agent, incident-db, schema ConfigMap, PVC
+│   ├── charts/agent/         # Helm chart: incident-agent, incident-executor, incident-db, RBAC
 │   └── argocd/               # Argo CD Applications: shop-app.yaml, agent-app.yaml
 ├── infra/
 │   ├── kind/                 # kind cluster definition
@@ -147,7 +158,8 @@ kind create cluster --config infra/kind/kind-config.yaml
 ```bash
 for svc in checkout payment inventory loadgen; do docker build -t incident-lab/$svc:0.1.0 apps/$svc; done
 for svc in checkout payment inventory loadgen; do kind load docker-image incident-lab/$svc:0.1.0 --name incident-lab; done
-docker build -t incident-lab/agent:0.3.1 apps/agent && kind load docker-image incident-lab/agent:0.3.1 --name incident-lab
+docker build -t incident-lab/agent:0.6.0 apps/agent && kind load docker-image incident-lab/agent:0.6.0 --name incident-lab
+docker build -t incident-lab/executor:0.1.0 apps/executor && kind load docker-image incident-lab/executor:0.1.0 --name incident-lab
 ```
 
 **3. Observability stack**
@@ -166,18 +178,36 @@ kubectl apply -f observability/dashboards/shop-health-configmap.yaml
 kubectl apply -f observability/alerts/shop-alerts.yaml
 ```
 
-**4. The Anthropic API key, as a Secret (never in a file or in Git)**
+**4. Secrets, created by hand (never in a file or in Git)**
+
+You need: an Anthropic API key; a Slack app made from the manifest below, installed to your
+workspace, with an app-level token (scope `connections:write`) and the bot invited to your channel;
+and a fine-grained GitHub token for this repo only, with *Contents: Read and write*.
+```yaml
+# Slack app manifest (api.slack.com/apps → Create New App → Paste a manifest)
+display_information: {name: Incident Agent}
+features: {bot_user: {display_name: incident-agent, always_online: true}}
+oauth_config: {scopes: {bot: [chat:write]}}
+settings: {interactivity: {is_enabled: true}, socket_mode_enabled: true}
+```
 ```bash
-read -s ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY      # paste the key; nothing is shown
+read -s ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY      # paste each value; nothing is shown
+read -s SLACK_BOT_TOKEN && export SLACK_BOT_TOKEN          # xoxb-…
+read -s SLACK_APP_TOKEN && export SLACK_APP_TOKEN          # xapp-…
+read -s GITHUB_EXECUTOR_TOKEN && export GITHUB_EXECUTOR_TOKEN
 kubectl create namespace agent
 kubectl create secret generic anthropic-api-key -n agent --from-literal=api-key="$ANTHROPIC_API_KEY"
+kubectl create secret generic slack-tokens -n agent --from-literal=bot-token="$SLACK_BOT_TOKEN" --from-literal=app-token="$SLACK_APP_TOKEN"
+kubectl create secret generic github-executor -n agent --from-literal=token="$GITHUB_EXECUTOR_TOKEN"
 ```
+Set your channel ID in `deploy/charts/agent/values.yaml` (`slack.channelId`), and in a fork the
+repository URL there (`executor.repoUrl`) as well.
 
 **5. Argo CD, which then deploys the shop and the agent from Git**
 ```bash
 helm upgrade --install argocd argo/argo-cd -n argocd --create-namespace -f infra/argocd/values.yaml --wait --timeout 10m
 kubectl apply -f deploy/argocd/shop-app.yaml -f deploy/argocd/agent-app.yaml
-kubectl get pods -n agent                        # incident-db first, then incident-agent
+kubectl get pods -n agent                        # incident-db first, then incident-agent and incident-executor
 kubectl get pods -n shop                         # postgres first, then the apps and loadgen
 kubectl logs -n shop deploy/loadgen --tail=3     # e.g. loadgen: {200: 40, 409: 5, 404: 5}
 ```
@@ -365,6 +395,63 @@ incident_opened (alertmanager) → investigation_started (agent) → diagnosis_r
 
 ---
 
+## One click fixes production (Phase 4)
+
+The headline demo from the design doc, run for real. The only human action was the Approve click.
+
+Incident #12's audit trail:
+
+```
+08:56:28  alertmanager             incident_opened         the alert fired
+08:56:28  agent                    investigation_started
+08:56:55  agent                    diagnosis_recorded      root cause: bcbb117 set DB_HOST to payment-db (27 s)
+08:56:55  agent                    slack_posted            message with [Approve] [Reject]
+08:57:44  slack:inthepursuit.0112  approval_granted        one click
+08:57:45  executor                 execution_started
+08:57:49  executor                 rollback_executed       new commit d8befb2 pushed, Argo CD sync requested
+09:01:28  alertmanager             incident_resolved
+09:01:29  agent                    slack_resolved_posted   "✅ Resolved" in the same thread
+```
+
+The commit the executor pushed, with nobody typing it:
+
+```
+d8befb2  incident-executor | Revert "Point payment at new database host"
+
+This reverts commit bcbb117.
+Approved by slack:inthepursuit.0112 in Slack for incident #12 (investigation 7).
+Executed by incident-executor.
+```
+
+| Step | Time |
+|---|---|
+| Alert to diagnosis in Slack | 27 s |
+| Click to fix pushed | 5 s |
+| Fix to "Resolved" | about 4 min (rollout, metrics averaging, Alertmanager's batching) |
+
+The diagnosis also handled the hard parts: the bad deploy contained two unrelated commits, which it
+ruled out, and it noted that the same change had caused an earlier outage.
+
+**Two identities, checked with `kubectl auth can-i`**
+
+| | Agent | Executor |
+|---|---|---|
+| Read shop pods, events, deployments | yes | no |
+| Patch Argo CD Applications | **no** | yes (only to request a sync) |
+| Delete pods / read Secrets | no | no |
+| GitHub write token | no | yes (one repo, contents only, 30 days) |
+
+**What the executor refuses:** an unapproved or expired approval, a second execution of the same
+approval, any action other than a rollback (for now), a commit that touches files outside the shop's
+chart (tested: a shop values commit was allowed, an agent code commit refused), and everything when
+the kill switch is off. The GitHub token is scrubbed from every error message and audit entry.
+
+**In production I would** have the executor open a pull request instead of pushing to `main`, give
+the agent and executor separate database roles, and verify recovery actively instead of waiting for
+the alert to resolve.
+
+---
+
 ## Things learned along the way
 
 **Kubernetes and config**
@@ -431,6 +518,24 @@ incident_opened (alertmanager) → investigation_started (agent) → diagnosis_r
 - **Numbers from code, judgement from the model.** Impact is arithmetic; the model only chooses the
   action, and code checks the choice against what exists.
 
+**Approval and execution**
+- **Monitoring is only as reliable as what it runs on.** When the laptop's network changed, cluster
+  DNS failed: the apps could not reach the collector, so no metrics arrived and the alert stayed
+  silent for 30 minutes while payment was down. Alerting on "no data" and monitoring from outside
+  the system guard against this.
+- **Gaps make alerts flap.** A short metrics gap resolved an alert that was still real, so one outage
+  became two incidents. `keep_firing_for` and reopening recent incidents are the fixes (Phase 5).
+- **Socket Mode avoids a public URL.** The agent connects out to Slack, so clicks reach a cluster on
+  a laptop; it reconnected on its own after the DNS outage.
+- **Let the database decide who was first.** `UPDATE … WHERE decision IS NULL RETURNING id` makes
+  double clicks and double executions impossible without any locking code.
+- **Scaling with `kubectl` would be undone.** Replicas are declared in Git, so self-heal reverts a
+  manual scale; that action has to become a commit too.
+- **Test the parts that can hurt before deploying them.** The executor's Argo CD refresh failed on
+  the first try (the client sends merge patches, not JSON patches); a local run against the cluster
+  caught it before any real incident depended on it.
+- **Once a bot pushes to `main`, pull before you commit.** Otherwise your next push is rejected.
+
 ---
 
 ## Roadmap
@@ -440,8 +545,8 @@ incident_opened (alertmanager) → investigation_started (agent) → diagnosis_r
 | 1. Platform | kind, services, OpenTelemetry, Prometheus/Loki/Tempo/Grafana, load generator and dashboard, Helm chart and Argo CD | **Done** |
 | 2. Alert to agent | Alert rules, Alertmanager webhook, agent skeleton, Postgres incident and audit tables | **Done** |
 | 3. Investigation | LangGraph agent with read-only tools for metrics, logs, traces, deploys and Kubernetes state | **Done** |
-| 4. Slack and approval | Diagnosis in Slack, Approve/Reject, executor that rolls back through GitOps | Next |
-| 5. Evaluation | 10 injected failure scenarios, scoring, offline evals in CI | Planned |
+| 4. Slack and approval | Diagnosis in Slack, Approve/Reject, executor that rolls back through GitOps | **Done** |
+| 5. Evaluation | 10 injected failure scenarios, scoring, offline evals in CI | Next |
 | 6. AWS | Terraform for VPC, EKS, ECR, IRSA; CI/CD with Trivy and cosign | Planned |
 | 7. Publish | Architecture diagram, ADRs, results write-up, demo video | Planned |
 
@@ -450,5 +555,6 @@ incident) will be published here, including the misses and why they happened.
 
 ---
 
-*Local development only: the Grafana password, passwordless Postgres databases, a Secret created by
-hand and plain-text in-cluster traffic are for a throwaway kind cluster, not a real environment.*
+*Local development only: the Grafana password, passwordless Postgres databases, Secrets created by
+hand, an executor that pushes straight to `main`, and plain-text in-cluster traffic are for a
+throwaway kind cluster, not a real environment.*
