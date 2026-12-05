@@ -22,7 +22,7 @@ services:
       PAYMENT_URL: http://payment
   inventory:
     tag: "0.1.0"
-    replicas: 3
+    replicas: 2
     env: {}
   payment:
     tag: "0.2.0"
