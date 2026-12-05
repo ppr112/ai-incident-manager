@@ -38,3 +38,4 @@ loadgen:
   tag: "0.1.0"
   rps: "5"
   targetUrl: http://checkout/checkout
+  # Shop chart values. Owners: platform team.
