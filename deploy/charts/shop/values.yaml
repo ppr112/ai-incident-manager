@@ -22,13 +22,13 @@ services:
       PAYMENT_URL: http://payment
   inventory:
     tag: "0.1.0"
-    replicas: 2
+    replicas: 2git add deploy/charts/shop/values.yaml && git commit -m "Scale inventory back after the weekend"
     env: {}
   payment:
     tag: "0.2.0"
     replicas: 2
     env: 
-      DB_HOST: postgres         # the Service name of the database
+      DB_HOST: postgress         # the Service name of the database
 postgres: 
    enabled: true
    image: postgres:16-alpine    
