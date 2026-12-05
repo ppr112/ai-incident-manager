@@ -40,7 +40,7 @@ spec:
             periodSeconds: 5
           livenessProbe:
             httpGet:
-              path: /healthz
+              path: /healtz
               port: http
             initialDelaySeconds: 5
             periodSeconds: 10
