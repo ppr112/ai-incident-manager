@@ -49,7 +49,8 @@ def cost(*parts: dict | None) -> float:
 
 def score_run(run: dict, scenario: dict, incidents: dict) -> dict:
     exp = scenario["expected"]
-    row = {"scenario": scenario["id"], "incident": run.get("incident")}
+    row = {"scenario": scenario["id"] + (" (re-run after fix)" if run.get("rerun") else ""),
+           "incident": run.get("incident"), "rerun": bool(run.get("rerun"))}
 
     if not run.get("incident"):
         return {**row, "result": "not detected"}
@@ -82,8 +83,9 @@ def score_run(run: dict, scenario: dict, incidents: dict) -> dict:
     row["result"] = "PASS" if row["passed"] else "FAIL"
 
     # Time from the alert firing to the diagnosis being ready
+    # Only the automatic first investigation measures speed; a re-run starts whenever a human asks.
     started = incidents.get(run["incident"], {}).get("started_at")
-    if started and inv.get("finished_at"):
+    if started and inv.get("finished_at") and inv["id"] == investigations[0]["id"]:
         row["minutes"] = round((ts(inv["finished_at"]) - ts(started)).total_seconds() / 60, 1)
     row["cost_usd"] = round(cost(hyp, rec), 3)
     row["got"] = f"{hyp.get('faulty_service')} / {rec.get('action')} {rec.get('revert_commit') or ''}".strip()
@@ -120,7 +122,10 @@ def main() -> None:
             f"| {r.get('cost_usd', '-')} | {r.get('got', '')} |"
         )
 
-    scored = [r for r in rows if "passed" in r]
+    # The headline counts each scenario once, on its first real attempt; re-runs after a fix are
+    # listed in the table but kept out of the totals.
+    first = [r for r in rows if not r["rerun"]]
+    scored = [r for r in first if "passed" in r]
     n = len(scored)
 
     def pct(key: str) -> str:
@@ -129,8 +134,9 @@ def main() -> None:
 
     summary = [
         "",
-        f"- Runs: {len(rows)} (diagnosed: {n}, not detected or failed: {len(rows) - n})",
-        f"- Passed: {sum(r['passed'] for r in scored)}/{n}",
+        f"- Scenarios: {len(first)} (diagnosed: {n}, not detected or failed: {len(first) - n}); "
+        f"re-runs after a fix: {sum(r['rerun'] for r in rows)} (not counted below)",
+        f"- Passed: {sum(r['passed'] for r in scored)}/{len(first)} scenarios",
         f"- Service correct: {pct('service_ok')}, cause correct: {pct('cause_ok')}, "
         f"action correct: {pct('action_ok')}, right commit: {pct('commit_ok')}",
     ]

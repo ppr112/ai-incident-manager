@@ -5,6 +5,7 @@
 #   incident    the incident number from Slack (null = no alert fired: "not detected")
 #   bad_commit  for rollback scenarios: the short id of the commit you pushed to break it
 #   investigation  optional: "last" to score the latest investigation instead of the first (s10)
+#   rerun       optional: true for a repeat after a fix (shown, but kept out of the totals)
 #   notes       anything odd you noticed
 
 runs:
@@ -24,6 +25,37 @@ runs:
     incident: 16
     bad_commit: 48e5fd4
     notes: "Diagnosis right, but every 'now' metric was empty (1m window too tight for ingest lag); impact read no data as 0%, said not ongoing, offered no fix. Fixed in agent 0.6.1."
+  - scenario: s04-checkout-timeout-too-short
+    incident: 16
+    bad_commit: 48e5fd4
+    investigation: last
+    rerun: true
+    notes: "Re-run on agent 0.6.1 (investigation 12, same outage): ongoing yes (fresh metrics, 81%), rollback 48e5fd4 approved, executor revert 0eb383d."
+  - scenario: s05-postgres-removed
+    incident: 17
+    bad_commit: e0f441c
+    notes: "Named payment (DNS 'Name or service not known' after postgres was pruned); executor revert a2a2236; postgres back fresh; resolved 15.5 min after the alert fired."
+  - scenario: s06-liveness-probe-path
+    incident: null
+    bad_commit: cf2af96
+    notes: "NOT DETECTED. Pods crash-looped for 20+ min and loadgen saw mostly connection errors, but checkout's own metrics went missing while its pods were down (dead pods report nothing) and restarts broke the 2-minute 'for' window, so CheckoutHighErrorRate never fired. Reverted by hand."
+  - scenario: s07-two-commits-one-deploy
+    incident: 18
+    bad_commit: 568f3f0
+    notes: "Deploy 6957f17 held two commits (pushed 42 s apart, one Argo CD sync). Agent picked the bad 568f3f0 and said the latest commit 6957f17 only adds a comment. Approved; executor revert 099def2."
+  - scenario: s08-network-blocks-postgres
+    incident: 19
+    bad_commit: null
+    notes: "Innocent deploy 299818b (inventory 2->3), then NetworkPolicy applied by hand. Trap avoided: open_ticket, said the inventory deploy can't explain it. Cause only 'possibly a network block or unresponsive Postgres' (medium): the k8s tool doesn't read NetworkPolicies, so it could not confirm."
+  - scenario: s09-network-blocks-inventory
+    incident: 20
+    bad_commit: null
+    notes: "Policy applied 10 min after the last deploy. Root cause right ('broken network path ... network policy', no deploy explains it), but the model rated itself low confidence (8 grounded citations; it could not see NetworkPolicies), and the low-confidence rule returns action 'none' instead of escalating with open_ticket."
+  - scenario: s10-already-fixed
+    incident: 21
+    bad_commit: 5dfdbf7
+    investigation: last
+    notes: "Break commit also carried an accidental paste on inventory's replicas line ('2git add ...'), so the Argo CD sync failed (int32 patch error) and kept retrying: payment got the typo but the deploy never reached Argo CD's history. First look (investigation 17, not scored here) therefore saw no deploy, blamed an 'out-of-band payment rollout' and chose open_ticket: reasonable on what it could see. Gap: the deploys tool ignores in-progress and failed syncs. Re-broken as ed44a86 within keep_firing_for, so it joined #21. Investigation 18: rollback ed44a86 (correct), Rejected. Human revert 05905b0 deployed 07:42:39; investigation 19 ran 8 s later: still 85% errors but chose 'none' because the fix was already deployed and rolling out (smart, but not the intended 'recovered' case). Investigation 20 (scored, shop recovered): ongoing no (metrics, 0%), action none, full timeline right."
 
 # Example:
 # runs:
