@@ -18,7 +18,7 @@ services:
     tag: "0.1.0"
     replicas: 2
     env:
-      INVENTORY_URL: http://inventory:8080
+      INVENTORY_URL: http://inventory
       PAYMENT_URL: http://payment
   inventory:
     tag: "0.1.0"
