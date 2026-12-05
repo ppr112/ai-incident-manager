@@ -24,3 +24,16 @@ spec:
             summary: "Checkout 5xx error rate above 5%"
             description: "{{ $value | humanizePercentage }} of checkout requests are failing with 5xx errors."
             
+        # Eval s06: crash-looping pods send no metrics, so the error-rate alert above stays
+        # silent while customers can't connect at all. Watch the restarts from outside the app.
+        - alert: ShopPodsCrashLooping
+          expr: |
+            max(increase(kube_pod_container_status_restarts_total{namespace="shop"}[10m])) >= 3
+          for: 2m
+          keep_firing_for: 5m
+          labels:
+            severity: critical
+            service: shop
+          annotations:
+            summary: "A shop container restarted 3+ times in 10 minutes"
+            description: "The worst shop container restarted {{ $value | humanize }} times in the last 10 minutes (crash loop)."

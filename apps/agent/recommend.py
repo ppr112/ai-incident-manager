@@ -78,11 +78,14 @@ def recommend(hypothesis: dict, impact: dict, evidence: dict) -> dict:
             None,
         )
     if "error" in hypothesis or hypothesis.get("confidence") == "low":
+        # Users are still affected and we are not sure why: escalate. "none" would read as
+        # "nothing to do" (eval s09), which is the opposite of what an unsure agent should say.
         return _decide(
-            "none",
+            "open_ticket",
             None,
-            "Diagnosis failed or is low-confidence; a human should investigate.",
-            ["skipped LLM: no trustworthy diagnosis"],
+            "Users are affected but the diagnosis failed or is low-confidence; "
+            "a human needs to investigate.",
+            ["skipped LLM: no trustworthy diagnosis, escalating"],
             None,
         )
 

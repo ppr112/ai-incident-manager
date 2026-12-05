@@ -122,6 +122,7 @@ def fetch_deploys(hours: int = 2) -> dict:
                         "app": app,
                         "deployed_at": entry["deployedAt"],
                         "revision": entry["revision"][:7],
+                        "sync": "completed",
                         "initiated_by": "automated sync"
                         if initiated.get("automated")
                         else initiated.get("username", "unknown"),
@@ -139,8 +140,45 @@ def fetch_deploys(hours: int = 2) -> dict:
                     }
                 )
 
+            unfinished = _unfinished_sync(http, obj, history, repo_url, app_path)
+            if unfinished:
+                deploys.append({"app": app, **unfinished})
+
     deploys.sort(key=lambda d: d["deployed_at"], reverse=True)
     return {"window_hours": hours, "deploys": deploys}
+
+
+def _unfinished_sync(http, obj: dict, history: list, repo_url: str, app_path: str):
+    """A sync that is still running or failed is not in Argo CD's history yet, but its changes
+    may already be live (eval s10: payment got the change while another resource failed)."""
+    op = obj.get("status", {}).get("operationState") or {}
+    if op.get("phase") not in ("Running", "Failed", "Error"):
+        return None
+    revision = (op.get("syncResult") or {}).get("revision") or (
+        (op.get("operation") or {}).get("sync") or {}
+    ).get("revision")
+    if not revision or (history and history[0]["revision"] == revision):
+        return None  # e.g. a retry of something already recorded
+    failed = [
+        f"{r.get('kind')}/{r.get('name')}: {(r.get('message') or '')[:150]}"
+        for r in (op.get("syncResult") or {}).get("resources", [])
+        if r.get("status") == "SyncFailed"
+    ]
+    return {
+        "deployed_at": op.get("startedAt"),
+        "revision": revision[:7],
+        "sync": "in progress (not finished, may be partly applied)"
+        if op.get("phase") == "Running"
+        else "failed (may be partly applied)",
+        "sync_message": (op.get("message") or "")[:300],
+        "failed_resources": failed[:5],
+        "initiated_by": "automated sync"
+        if (op.get("operation") or {}).get("initiatedBy", {}).get("automated")
+        else "unknown",
+        "changes": _github_compare(http, repo_url, history[0]["revision"], revision, app_path)
+        if history
+        else _github_commit(http, repo_url, revision),
+    }
 
 
 if __name__ == "__main__":

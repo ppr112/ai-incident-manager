@@ -40,7 +40,7 @@ alertmanager:
       routes:
         - receiver: incident-agent
           matchers:
-            - alertname = "CheckoutHighErrorRate"
+            - alertname =~ "CheckoutHighErrorRate|ShopPodsCrashLooping"
     receivers:
       - name: "null"
       - name: incident-agent

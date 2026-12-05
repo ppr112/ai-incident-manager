@@ -4,7 +4,7 @@ kind: ServiceAccount
 metadata:
   name: incident-agent
 ---
-# Read-only access to the shop: pods, events, deployments. Nothing else.
+# Read-only access to the shop: pods, events, deployments, network policies. Nothing else.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -16,6 +16,9 @@ rules:
     verbs: ["get", "list", "watch"]
   - apiGroups: ["apps"]
     resources: ["deployments"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
     verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
