@@ -30,7 +30,7 @@ services:
     env: 
       DB_HOST: postgres         # the Service name of the database
 postgres: 
-   enabled: false
+   enabled: true
    image: postgres:16-alpine    
 
 loadgen:
